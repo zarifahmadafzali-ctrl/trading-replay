@@ -38,6 +38,7 @@ import {
 } from "../lib/drawingModel";
 import { mergeEngineShapeResult } from "../lib/chartShapesSync";
 import { shouldApplyParentShapes } from "../lib/shapesPropSync";
+import { canCommitTwoPoint, canCommitChannel, isValidAnchor } from "../lib/drawingGeometry";
 import { crosshairMode, lwcMayWriteCrosshair } from "../lib/crosshairOwnership";
 import { drawShape } from "../lib/drawingRender";
 import { DrawingSettingsBar } from "./DrawingSettingsBar";
@@ -1795,6 +1796,10 @@ export function Chart({
 
     // Text: single click
     if (tool === "text") {
+      if (!isValidAnchor(point)) {
+        setHint("Invalid point · try again");
+        return;
+      }
       const defaults = loadToolDefaults("text");
       // Always place a visible box; empty saved defaults must not hide the shape.
       const initialText =
@@ -1833,6 +1838,11 @@ export function Chart({
         return;
       }
       const a = steps[0], b = steps[1], c = point;
+      if (!canCommitChannel(a, b, c)) {
+        setHint("Channel needs a non-zero baseline · click A and B apart, then width");
+        scheduleRedraw();
+        return;
+      }
       stepsRef.current = [];
       const defaults = loadToolDefaults("channel");
       const shape = createShape("channel", { a, b, c }, uid(), defaults) as Shape;
@@ -1845,6 +1855,10 @@ export function Chart({
     }
 
     if (steps.length === 0) {
+      if (!isValidAnchor(point)) {
+        setHint("Invalid point · try again");
+        return;
+      }
       stepsRef.current = [point];
       setHint(
         tool === "measure"
@@ -1856,6 +1870,12 @@ export function Chart({
     }
     const a = steps[0];
     const b = point;
+    if (!canCommitTwoPoint(a, b)) {
+      // Keep first anchor; wait for a distinct second point (common on touch double-fire).
+      setHint("Move further, then click the second point");
+      scheduleRedraw();
+      return;
+    }
     stepsRef.current = [];
     const kind =
       tool === "ray" || tool === "extended" || tool === "trendline"
@@ -2686,7 +2706,7 @@ export function Chart({
             // Free continuous coordinate — not restricted to candle OHLC (v3.16.2)
             const raw = fromXY(x, y);
             const pt = raw ? applyMagnet(raw, magnetModeRef.current) : null;
-            if (pt) {
+            if (pt && isValidAnchor(pt)) {
               const shape: Shape =
                 tool === "hline"
                   ? { id: uid(), kind: "hline", price: pt.price }
@@ -2754,20 +2774,10 @@ export function Chart({
         scheduleRedraw();
       }
 
-      // Manual double-tap: mobile often skips native dblclick.
+      // Touch double-tap tracking only (placement already handled above via isTap).
+      // A second placePoint here completed two-point tools with A≈B on quick double-fire.
       if (ev.pointerType === "touch" && isTap) {
-        const now = Date.now();
-        const prevTap = doubleTapRef.current;
-        if (prevTap && now - prevTap.time < 400 && Math.hypot(x - prevTap.x, y - prevTap.y) < 30) {
-          doubleTapRef.current = null;
-          const tool = drawToolRef.current;
-          if (tool === "trendline" || tool === "ray" || tool === "extended" || tool === "rectangle" || tool === "measure" || tool === "fib") {
-            const pt = fromXY(x, y);
-            if (pt) placePoint(pt);
-          }
-        } else {
-          doubleTapRef.current = { x, y, time: now };
-        }
+        doubleTapRef.current = { x, y, time: Date.now() };
       }
     };
 
