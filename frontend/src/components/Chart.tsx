@@ -3082,9 +3082,13 @@ export function Chart({
       };
     }
 
-    // Projection source = what the chart now holds. Set AFTER setData/update (never during render) and force
-    // a repaint: the logical range can be numerically identical across a timeframe/window change.
-    projBarsRef.current = bars;
+    // Projection source must match the LWC series order 1:1 (played + unplayed + future pad).
+    // Using only `bars` omitted synthetic future whitespace and shifted logical↔time mapping so
+    // new drawings (e.g. rectangle) could land on the left of the visible chart.
+    projBarsRef.current = [
+      ...bars.map((b) => ({ time: b.time })),
+      ...futureTimes.map((t) => ({ time: t })),
+    ];
     projStepRef.current = stepSec;
     dataVersionRef.current += 1;
     overlayPaintKeyRef.current = "";
