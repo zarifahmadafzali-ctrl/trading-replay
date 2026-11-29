@@ -2453,28 +2453,8 @@ export function Chart({
       // fight rubber-band placement. Order tools (long/short) must NOT capture
       // or disable pan/zoom — only handle drags do (below). Chart stays free
       // while configuring SL/TP on a draft/open position.
-      const toolNow = drawToolRef.current;
-      const isGeometryDrawTool =
-        toolNow === "trendline" ||
-        toolNow === "ray" ||
-        toolNow === "extended" ||
-        toolNow === "rectangle" ||
-        toolNow === "measure" ||
-        toolNow === "fib" ||
-        toolNow === "channel" ||
-        toolNow === "text" ||
-        toolNow === "hline" ||
-        toolNow === "vline";
-      if (isGeometryDrawTool) {
-        setChartInteraction(false);
-        try {
-          el.setPointerCapture(ev.pointerId);
-        } catch {
-          /* ignore */
-        }
-        ev.preventDefault();
-        // do not return — continue into hit-test / place flow
-      }
+      // Geometry tools no longer freeze the whole chart on pointerdown.
+      // Pan/zoom stays on; only a real handle/body drag calls setChartInteraction(false).
 
       const hit = hitTestDrag(x, y, ev.pointerType === "touch");
       if (hit) {
@@ -2779,6 +2759,12 @@ export function Chart({
       if (ev.pointerType === "touch" && isTap) {
         doubleTapRef.current = { x, y, time: Date.now() };
       }
+
+      // If this gesture did not hold an active drag, ensure pan/zoom is on
+      // (geometry tools used to leave the chart frozen after a simple click).
+      if (!dragRef.current) {
+        setChartInteraction(true);
+      }
     };
 
     el.addEventListener("pointerdown", onPointerDown);
@@ -2966,21 +2952,11 @@ export function Chart({
       },
     });
     stepsRef.current = [];
-    // Geometry tools disable pan while active; order tools (long/short) keep
-    // pan/zoom so SL/TP can be adjusted without freezing the chart.
-    const geometryDrawing =
-      drawTool === "trendline" ||
-      drawTool === "ray" ||
-      drawTool === "extended" ||
-      drawTool === "rectangle" ||
-      drawTool === "measure" ||
-      drawTool === "fib" ||
-      drawTool === "channel" ||
-      drawTool === "text" ||
-      drawTool === "hline" ||
-      drawTool === "vline";
-    // Geometry tools disable pan while placing; Long/Short keep pan so SL/TP stays usable.
-    setChartInteraction(!geometryDrawing);
+    // Do not freeze pan/zoom for the whole time a geometry tool is selected.
+    // Interaction is only disabled while an actual handle/body drag is active (see onPointerDown).
+    if (!dragRef.current) {
+      setChartInteraction(true);
+    }
     if (drawTool === "trendline" || drawTool === "ray" || drawTool === "extended") {
       setHint("Click Point A · move for live preview · click Point B");
     } else if (drawTool === "rectangle") {

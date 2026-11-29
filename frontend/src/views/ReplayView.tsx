@@ -1680,9 +1680,15 @@ export function ReplayView({ backendOnline }: { backendOnline: boolean | null })
         return;
       }
     }
-    // P5: leaving long/short (or switching tools) drops unfinished position drafts only.
-    // Confirmed open/pending positions are never removed by tr-cancel-draft.
-    if (t !== "long" && t !== "short") {
+    // Drop unfinished position drafts only when switching to another drawing tool.
+    // Returning to crosshair/none must KEEP the draft — spawnDraft switches to crosshair
+    // so the user can pan while editing SL/TP; cancelling here erased the box immediately.
+    if (
+      t !== "long" &&
+      t !== "short" &&
+      t !== "crosshair" &&
+      t !== "none"
+    ) {
       try {
         window.dispatchEvent(new Event("tr-cancel-draft"));
       } catch {

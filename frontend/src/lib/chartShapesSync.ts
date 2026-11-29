@@ -6,6 +6,7 @@
 export type ShapeLike = {
   id: string;
   kind: string;
+  status?: string;
   [key: string]: unknown;
 };
 
@@ -32,6 +33,12 @@ export function mergeEngineShapeResult<T extends ShapeLike>(
 
   for (const s of current) {
     if (s.kind === "position") {
+      // Drafts are user-editing state; the engine never owns them — always keep live draft.
+      if (s.status === "draft") {
+        out.push(s);
+        seen.add(s.id);
+        continue;
+      }
       const eng = engineById.get(s.id);
       if (eng) {
         out.push(eng);

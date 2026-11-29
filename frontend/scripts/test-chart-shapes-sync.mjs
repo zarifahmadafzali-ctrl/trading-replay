@@ -19,6 +19,11 @@ function mergeEngineShapeResult(current, engineOut, inputIds) {
   const seen = new Set();
   for (const s of current) {
     if (s.kind === "position") {
+      if (s.status === "draft") {
+        out.push(s);
+        seen.add(s.id);
+        continue;
+      }
       const eng = engineById.get(s.id);
       if (eng) {
         out.push(eng);
@@ -77,6 +82,15 @@ const m4 = mergeEngineShapeResult(
 );
 assert(!m4.some((s) => s.id === "p2"), "removed position dropped");
 assert(m4.some((s) => s.id === "t3"), "trend still there");
+
+// E: draft always kept even if in inputIds and missing from engineOut
+const m5 = mergeEngineShapeResult(
+  [{ id: "d1", kind: "position", status: "draft" }, { id: "t4", kind: "trendline" }],
+  [{ id: "p1", kind: "position", status: "open" }],
+  new Set(["d1", "p1"])
+);
+assert(m5.some((s) => s.id === "d1" && s.status === "draft"), "draft survives engine");
+assert(m5.some((s) => s.id === "t4"), "geometry with draft survives");
 
 assert(src.includes("mergeEngineShapeResult"), "source present");
 console.log("test-chart-shapes-sync: PASS");
