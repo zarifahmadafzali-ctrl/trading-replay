@@ -1459,7 +1459,9 @@ export function Chart({
     const paintKey = overlayPaintKey();
     const dbgHost = window as unknown as { __trDraw?: { paints: number; skips: number } };
     const dbg = dbgHost.__trDraw || (dbgHost.__trDraw = { paints: 0, skips: 0 });
-    if (paintKey === overlayPaintKeyRef.current) {
+    // FIX: during a geometry drag, never skip — paint key only encodes drag.id:field,
+    // which stays constant while the geometry actually changes each frame.
+    if (paintKey === overlayPaintKeyRef.current && !isGeneralDrawingDrag(dragRef.current)) {
       dbg.skips += 1;
       return;
     }
