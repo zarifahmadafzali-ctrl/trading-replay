@@ -604,6 +604,8 @@ export function Chart({
             : (normalizeShape(s as DrawingShape) as Shape)
         );
         shapeFpCacheRef.current = { valid: false, prop: null, fp: "" };
+        // Parent restored / replaced geometry — paint immediately (do not wait for next pointer move).
+        scheduleRedraw();
       }
       // else awaiting parent still stale — keep shapesRef
     }
@@ -946,6 +948,7 @@ export function Chart({
       ...(activeAccountIdRef.current ? { accountId: activeAccountIdRef.current } : {}),
     };
     setShapes([...kept, draft]);
+    selectedShapeIdRef.current = draft.id;
     onSelectedShapeIdRef.current?.(draft.id);
     // Return to crosshair so pan/zoom works while editing SL/TP on the draft.
     onDrawToolChangeRef.current?.("crosshair");
@@ -1314,14 +1317,22 @@ export function Chart({
     if (!handles) return null;
     let x = handles.chart.timeScale().timeToCoordinate(p.time as UTCTimestamp);
     // Fallback: continuous logical → coordinate when time is between/outside bars
-    if (x == null) {
-      const logical = timeToLogicalIndex(p.time);
-      if (logical != null) {
+    if (x == null || !Number.isFinite(x)) {
+      let logical = timeToLogicalIndex(p.time);
+      if (logical != null && Number.isFinite(logical)) {
         x = handles.chart.timeScale().logicalToCoordinate(logical as any);
+        // If still null (index slightly outside series), nudge into [0, last] once.
+        if ((x == null || !Number.isFinite(x)) && projectionBars().length > 0) {
+          const last = projectionBars().length - 1;
+          const clamped = Math.max(0, Math.min(last, logical));
+          if (clamped !== logical) {
+            x = handles.chart.timeScale().logicalToCoordinate(clamped as any);
+          }
+        }
       }
     }
     const y = handles.candles.priceToCoordinate(p.price);
-    if (x == null || y == null) return null;
+    if (x == null || y == null || !Number.isFinite(x) || !Number.isFinite(y)) return null;
     return { x, y };
   }
 
@@ -1816,6 +1827,7 @@ export function Chart({
             : 0.85,
       }) as Shape;
       setShapes([...shapesRef.current, shape]);
+      selectedShapeIdRef.current = shape.id;
       onSelectedShapeIdRef.current?.(shape.id);
       onDrawToolChangeRef.current?.("crosshair");
       setHint("Text placed · edit text in the settings bar");
@@ -1847,6 +1859,7 @@ export function Chart({
       const defaults = loadToolDefaults("channel");
       const shape = createShape("channel", { a, b, c }, uid(), defaults) as Shape;
       setShapes([...shapesRef.current, shape]);
+      selectedShapeIdRef.current = shape.id;
       onSelectedShapeIdRef.current?.(shape.id);
       onDrawToolChangeRef.current?.("crosshair");
       setHint("Channel placed");
@@ -1898,6 +1911,8 @@ export function Chart({
       (shape as TrendlineShape).kind = tool;
     }
     setShapes([...shapesRef.current, shape]);
+    // Sync ref immediately so the next pointerdown can drag without waiting for React props.
+    selectedShapeIdRef.current = shape.id;
     onSelectedShapeIdRef.current?.(shape.id);
     onDrawToolChangeRef.current?.("crosshair");
     setHint("Done · select to move · Delete key or settings bar to remove");
@@ -2487,6 +2502,7 @@ export function Chart({
           return;
         }
         if (isDrawing && !alreadySelected) {
+          selectedShapeIdRef.current = hit.id;
           onSelectedShapeIdRef.current?.(hit.id);
           setHint("Selected · drag to move, Delete key or settings bar to remove");
           scheduleRedraw();
@@ -2496,6 +2512,7 @@ export function Chart({
         }
         // Positions: select on interaction so PositionSettingsBar mounts.
         if (shape && shape.kind === "position") {
+          selectedShapeIdRef.current = hit.id;
           onSelectedShapeIdRef.current?.(hit.id);
         }
         dragRef.current = { ...hit, shiftKey: !!ev.shiftKey };
@@ -2692,6 +2709,7 @@ export function Chart({
                   ? { id: uid(), kind: "hline", price: pt.price }
                   : { id: uid(), kind: "vline", time: pt.time };
               setShapes([...shapesRef.current, shape]);
+              selectedShapeIdRef.current = shape.id;
               onSelectedShapeIdRef.current?.(shape.id);
               // Auto-return to cursor so the next tap selects/drags instead of placing again.
               onDrawToolChangeRef.current?.("crosshair");
@@ -3082,11 +3100,12 @@ export function Chart({
       };
     }
 
-    // Projection source must match the LWC series order 1:1 (played + unplayed + future pad).
-    // Using only `bars` omitted synthetic future whitespace and shifted logical↔time mapping so
-    // new drawings (e.g. rectangle) could land on the left of the visible chart.
+    // Projection source must match LWC series order 1:1:
+    // setData([...played OHLC, ...unplayed whitespace, ...future whitespace]).
+    // Build from the same arrays used above so incremental vs full paths stay aligned.
     projBarsRef.current = [
-      ...bars.map((b) => ({ time: b.time })),
+      ...played.map((b) => ({ time: b.time })),
+      ...unplayed.map((b) => ({ time: b.time })),
       ...futureTimes.map((t) => ({ time: t })),
     ];
     projStepRef.current = stepSec;
