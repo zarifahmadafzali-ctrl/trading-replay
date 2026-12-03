@@ -1312,22 +1312,38 @@ export function Chart({
     return logicalToTime(projectionBars(), logical, barPeriodSec());
   }
 
+  // Temporary dev-only diagnostics for coordinate mapping. Enable via
+  // window.__trDrawDebug = true to log projection events without flooding production.
+  const __trDrawDebug = (typeof window !== "undefined" && (window as any).__trDrawDebug) || false;
+  function __trDrawLog(...args: unknown[]) {
+    if (__trDrawDebug) console.log("[tr-draw]", ...args);
+  }
+
   function toXY(p: ChartPoint): { x: number; y: number } | null {
     const handles = handlesRef.current;
     if (!handles) return null;
     let x = handles.chart.timeScale().timeToCoordinate(p.time as UTCTimestamp);
-    // Fallback: continuous logical → coordinate when time is between/outside bars
+    // Fallback: continuous logical → coordinate when time is between/outside bars.
+    // LWC logicalToCoordinate requires integer indices and returns 0 for fractional
+    // indices (which wrongly pins drawings to the left edge). Interpolate between
+    // the two nearest integer coordinates instead.
     if (x == null || !Number.isFinite(x)) {
-      let logical = timeToLogicalIndex(p.time);
+      const logical = timeToLogicalIndex(p.time);
       if (logical != null && Number.isFinite(logical)) {
-        x = handles.chart.timeScale().logicalToCoordinate(logical as any);
-        // If still null (index slightly outside series), nudge into [0, last] once.
-        if ((x == null || !Number.isFinite(x)) && projectionBars().length > 0) {
+        const ts = handles.chart.timeScale();
+        const i0 = Math.floor(logical);
+        const i1 = Math.ceil(logical);
+        const c0 = ts.logicalToCoordinate(i0 as any);
+        const c1 = ts.logicalToCoordinate(i1 as any);
+        if (c0 != null && c1 != null && Number.isFinite(c0) && Number.isFinite(c1)) {
+          x = (c0 + (logical - i0) * (c1 - c0)) as any;
+          __trDrawLog("toXY interp", { time: p.time, logical, i0, i1, c0, c1, x });
+        } else if (projectionBars().length > 0) {
+          // Out of projection range — clamp to nearest valid index rather than pinning to edge.
           const last = projectionBars().length - 1;
           const clamped = Math.max(0, Math.min(last, logical));
-          if (clamped !== logical) {
-            x = handles.chart.timeScale().logicalToCoordinate(clamped as any);
-          }
+          x = ts.logicalToCoordinate(clamped as any);
+          __trDrawLog("toXY clamp", { time: p.time, logical, clamped, x });
         }
       }
     }
@@ -1343,8 +1359,19 @@ export function Chart({
     let x = handles.chart.timeScale().timeToCoordinate(time as UTCTimestamp);
     if (x == null || !Number.isFinite(x)) {
       const logical = timeToLogicalIndex(time);
-      if (logical != null) {
-        x = handles.chart.timeScale().logicalToCoordinate(logical as any);
+      if (logical != null && Number.isFinite(logical)) {
+        const ts = handles.chart.timeScale();
+        const i0 = Math.floor(logical);
+        const i1 = Math.ceil(logical);
+        const c0 = ts.logicalToCoordinate(i0 as any);
+        const c1 = ts.logicalToCoordinate(i1 as any);
+        if (c0 != null && c1 != null && Number.isFinite(c0) && Number.isFinite(c1)) {
+          x = (c0 + (logical - i0) * (c1 - c0)) as any;
+        } else if (projectionBars().length > 0) {
+          const last = projectionBars().length - 1;
+          const clamped = Math.max(0, Math.min(last, logical));
+          x = ts.logicalToCoordinate(clamped as any);
+        }
       }
     }
     if (x == null || !Number.isFinite(x)) return null;
