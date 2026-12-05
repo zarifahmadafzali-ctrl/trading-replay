@@ -14,6 +14,8 @@ export type RenderEnv = {
   project: (p: Pt) => Px | null;
   bounds: Bounds;
   selected: boolean;
+  /** Subtle hover highlight (not selection). Phase 2. */
+  hovered?: boolean;
   priceDecimals?: number;
   /** seconds per bar of the displayed timeframe (for "N bars") */
   barSec?: number;
@@ -144,9 +146,15 @@ function yAtX(P: Px, Q: Px, x: number): number | null {
 
 export function drawShape(ctx: CanvasRenderingContext2D, shape: DrawingShape, env: RenderEnv): boolean {
   const { project, bounds, selected } = env;
+  const hovered = !!(env.hovered && !selected);
   const dec = env.priceDecimals ?? 2;
   ctx.save();
   try {
+    if (hovered) {
+      // Subtle TradingView-style hover: slight outer glow without changing stored style.
+      ctx.shadowColor = "rgba(255,255,255,0.35)";
+      ctx.shadowBlur = 4;
+    }
     const s = normalizeShape(shape);
     if (s.kind === "trendline" || s.kind === "ray" || s.kind === "extended") {
       drawTrend(ctx, s as TrendlineShape, env, dec);

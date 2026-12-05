@@ -431,6 +431,10 @@ export function Chart({
   instRef.current = inst;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
+  /** Phase 2: dynamic layer (open PnL labels) — updates on price without full static redraw. */
+  const dynOverlayRef = useRef<HTMLCanvasElement | null>(null);
+  const dynRafRef = useRef<number | null>(null);
+  const hoverShapeIdRef = useRef<string | null>(null);
   const handlesRef = useRef<ChartHandles | null>(null);
   /** Track last series paint for incremental candle updates (P3). */
   const chartDataMetaRef = useRef<{
@@ -685,28 +689,10 @@ export function Chart({
       }
       shapeFpCacheRef.current = { valid: true, prop: shapesPropRef.current, fp };
     }
-    // Live open PnL labels depend on market price (not stored on the shape).
-    // Phase 1: Only include price when it changes meaningfully (>0.01% relative)
-    // to avoid full overlay redraw on every market tick. PnL labels still update
-    // on meaningful price moves.
-    const mpx = marketRef.current.price;
-    if (mpx != null && Number.isFinite(mpx)) {
-      for (let i = 0; i < arr.length; i++) {
-        const sh = arr[i]!;
-        if (sh.kind === "position" && (sh as PositionShape).status === "open") {
-          const lastPrice = __trDrawLastPriceRef.current;
-          const relChange =
-            lastPrice === null ? 1 : Math.abs(mpx - lastPrice) / Math.abs(mpx);
-          if (relChange > 0.0001) {
-            // 0.01% threshold — PnL updates on meaningful moves, not every tick
-            __trDrawLastPriceRef.current = mpx;
-            fp += `|m${mpx.toFixed(6)}`;
-            __trDrawPerfRef.current.priceRedraws += 1;
-          }
-          break;
-        }
-      }
-    }
+    // Phase 2: market price is NOT part of the static paint key.
+    // Open-position PnL is drawn on dynOverlayRef via scheduleDynRedraw().
+    // Hover highlight is part of static key so only the hovered stroke refreshes.
+    if (hoverShapeIdRef.current) fp += `|h${hoverShapeIdRef.current}`;
     let range = "";
     try {
       const r = handlesRef.current?.chart.timeScale().getVisibleLogicalRange();
@@ -794,7 +780,99 @@ export function Chart({
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = null;
       redrawOverlay();
+      // Keep dynamic PnL layer in sync after any static repaint.
+      scheduleDynRedraw();
     });
+  }
+
+  /** Phase 2: coalesce dynamic PnL layer updates (price ticks) without static redraw. */
+  function scheduleDynRedraw() {
+    if (dynRafRef.current != null) return;
+    dynRafRef.current = requestAnimationFrame(() => {
+      dynRafRef.current = null;
+      redrawDynOverlay();
+    });
+  }
+
+  /**
+   * Phase 2 dynamic overlay: only open-position live PnL badges.
+   * Independent of overlayPaintKey so market ticks do not clear/redraw static drawings.
+   */
+  function redrawDynOverlay() {
+    const canvas = dynOverlayRef.current;
+    const handles = handlesRef.current;
+    if (!canvas || !handles) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    if (w <= 0 || h <= 0) return;
+    const dpr = window.devicePixelRatio || 1;
+    const needW = Math.max(1, Math.floor(w * dpr));
+    const needH = Math.max(1, Math.floor(h * dpr));
+    if (canvas.width !== needW || canvas.height !== needH) {
+      canvas.width = needW;
+      canvas.height = needH;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const mpx = marketRef.current.price;
+    if (mpx == null || !Number.isFinite(mpx)) return;
+
+    const t0 = __trDrawDebugRef.current ? performance.now() : 0;
+    let badges = 0;
+    for (const s of shapesRef.current) {
+      if (s.kind !== "position") continue;
+      const pos = s as PositionShape;
+      if (pos.status !== "open") continue;
+      if ("visible" in pos && pos.visible === false) continue;
+      const box = positionBox(pos as never, {
+        xOf: (tm: number) => timeToX(tm),
+        yOf: (pr: number) => toY(pr),
+        w,
+      });
+      if (!box) continue;
+      const si = sizingInfo(
+        pos as PositionShape,
+        captureRiskSnapshotRef.current?.(pos as PositionShape) as never,
+        mpx
+      );
+      let openPnL: number | null = si.openPnL;
+      if (openPnL == null) {
+        openPnL = pos.side === "long" ? mpx - pos.entry.price : pos.entry.price - mpx;
+      }
+      if (openPnL == null || !Number.isFinite(openPnL)) continue;
+      badges += 1;
+      const label =
+        (openPnL >= 0 ? "+" : "") +
+        openPnL.toFixed(si.lot != null ? 2 : 1) +
+        (si.lot != null ? "" : " pts");
+      const bx = (box.x0 + box.x1) / 2;
+      const by = box.entryY - 6;
+      const positive = openPnL >= 0;
+      ctx.font = "bold 11px -apple-system, Segoe UI, Roboto, sans-serif";
+      const tw = ctx.measureText(label).width;
+      const padX = 6;
+      const padY = 3;
+      const bw = tw + padX * 2;
+      const bh = 16;
+      const left = Math.round(bx - bw / 2);
+      const top = Math.round(by - bh);
+      ctx.fillStyle = positive ? "rgba(16, 185, 129, 0.92)" : "rgba(239, 68, 68, 0.92)";
+      ctx.fillRect(left, top, bw, bh);
+      ctx.fillStyle = "#fff";
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "center";
+      ctx.fillText(label, left + bw / 2, top + bh / 2 + 0.5);
+    }
+    if (__trDrawDebugRef.current) {
+      const perf = __trDrawPerfRef.current as Record<string, number>;
+      perf.dynRedraws = (perf.dynRedraws || 0) + 1;
+      perf.dynBadges = badges;
+      perf.dynMs = (perf.dynMs || 0) + (performance.now() - t0);
+      perf.priceRedraws = (perf.priceRedraws || 0) + 1;
+    }
   }
 
   /**
@@ -1631,6 +1709,7 @@ export function Chart({
             project: toXY,
             bounds: paneBounds,
             selected: selectedShapeIdRef.current === s.id,
+            hovered: hoverShapeIdRef.current === s.id,
             priceDecimals: instRef.current.decimals,
             barSec,
           })
@@ -2743,6 +2822,13 @@ export function Chart({
               el.style.cursor = next;
               lastHoverCursorRef.current = next;
             }
+            // Phase 2: subtle hover highlight (id only; no store mutation).
+            const nextHover = hit && hit.id ? hit.id : null;
+            if (nextHover !== hoverShapeIdRef.current) {
+              hoverShapeIdRef.current = nextHover;
+              overlayPaintKeyRef.current = "";
+              scheduleRedraw();
+            }
           });
         }
         // Hover-only: no overlay visual change (LWC owns crosshair).
@@ -3567,7 +3653,12 @@ export function Chart({
 
   useEffect(() => {
     scheduleRedraw();
-  }, [shapes, marketPrice]);
+  }, [shapes]);
+
+  // Phase 2: price ticks update dynamic PnL layer only (not full static overlay).
+  useEffect(() => {
+    scheduleDynRedraw();
+  }, [marketPrice, marketTime]);
 
   // C2 UI: show Bid/Ask price lines when tick execution quotes are available.
   useEffect(() => {
@@ -3639,6 +3730,12 @@ export function Chart({
         ref={overlayRef}
         className="chart-overlay"
         style={{ position: "absolute", inset: 0, pointerEvents: "none", touchAction: "none" }}
+      />
+      <canvas
+        ref={dynOverlayRef}
+        className="chart-overlay chart-dyn-overlay"
+        style={{ position: "absolute", inset: 0, pointerEvents: "none", touchAction: "none" }}
+        aria-hidden
       />
       {(() => {
         const sel = shapes.find((s) => s.id === selectedShapeId);
