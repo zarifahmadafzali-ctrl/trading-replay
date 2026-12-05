@@ -829,7 +829,10 @@ export function Chart({
       if ("visible" in pos && pos.visible === false) continue;
       const box = positionBox(pos as never, {
         xOf: (tm: number) => timeToX(tm),
-        yOf: (pr: number) => toY(pr),
+        yOf: (pr: number) => {
+          const y = handles.candles.priceToCoordinate(pr);
+          return y == null || !Number.isFinite(y) ? null : y;
+        },
         w,
       });
       if (!box) continue;
@@ -1130,15 +1133,20 @@ export function Chart({
       } catch {
         /* scale optional */
       }
-      // Synchronous overlay redraw so drawings are painted before capture
+      // Synchronous overlay redraw so drawings + dyn PnL are painted before capture
       try {
         if (rafRef.current != null) {
           cancelAnimationFrame(rafRef.current);
-      if (ohlcRafRef.current != null) cancelAnimationFrame(ohlcRafRef.current);
-      if (hoverHitRafRef.current != null) cancelAnimationFrame(hoverHitRafRef.current);
           rafRef.current = null;
         }
+        if (dynRafRef.current != null) {
+          cancelAnimationFrame(dynRafRef.current);
+          dynRafRef.current = null;
+        }
+        if (ohlcRafRef.current != null) cancelAnimationFrame(ohlcRafRef.current);
+        if (hoverHitRafRef.current != null) cancelAnimationFrame(hoverHitRafRef.current);
         redrawOverlay();
+        redrawDynOverlay();
       } catch {
         /* */
       }
@@ -1180,6 +1188,10 @@ export function Chart({
       const overlay = overlayRef.current;
       if (overlay && overlay.width > 0 && overlay.height > 0) {
         octx.drawImage(overlay, 0, 0, out.width, out.height);
+      }
+      const dyn = dynOverlayRef.current;
+      if (dyn && dyn.width > 0 && dyn.height > 0) {
+        octx.drawImage(dyn, 0, 0, out.width, out.height);
       }
       const dataUrl = out.toDataURL("image/png");
       try {
@@ -3194,6 +3206,9 @@ export function Chart({
       handlesRef.current = null;
       indicatorSeriesRef.current.clear();
       if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+      if (dynRafRef.current != null) cancelAnimationFrame(dynRafRef.current);
+      dynRafRef.current = null;
+      hoverShapeIdRef.current = null;
     };
   }, []);
 
