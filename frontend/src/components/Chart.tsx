@@ -572,6 +572,40 @@ export function Chart({
   const overlayPaintKeyRef = useRef<string>("");
   const shapeFpCacheRef = useRef<{ valid: boolean; prop: Shape[] | null; fp: string }>({ valid: false, prop: null, fp: "" });
 
+  // Phase 1: Development-only performance instrumentation.
+  // Disabled unless window.__trDrawDebug is true — no production overhead.
+  const __trDrawDebugRef = useRef<boolean>(false);
+  const __trDrawPerfRef = useRef<{
+    redrawCalls: number;
+    redrawSkips: number;
+    totalRedrawMs: number;
+    wheelRedraws: number;
+    priceRedraws: number;
+    shapesProcessed: number;
+    lastReportTime: number;
+  }>({
+    redrawCalls: 0,
+    redrawSkips: 0,
+    totalRedrawMs: 0,
+    wheelRedraws: 0,
+    priceRedraws: 0,
+    shapesProcessed: 0,
+    lastReportTime: performance.now(),
+  });
+
+  // Phase 1: Cached pane dimensions to avoid repeated LWC API calls.
+  // Invalidated on container resize, chart resize, forceChartResize, and chart recreation.
+  const paneInfoCacheRef = useRef<{
+    info: PaneInfo;
+    time: number;
+    canvasW: number;
+    canvasH: number;
+  } | null>(null);
+
+  // Phase 1: Track last market price included in paint key to avoid full redraw
+  // on every price tick. PnL labels still update — just not on every micro-tick.
+  const __trDrawLastPriceRef = useRef<number | null>(null);
+
   // P8: normalize only when the shapes prop identity changes (avoid per-render map alloc).
   // During general-drawing drag, shapesRef is authoritative — do not clobber with stale parent props.
   // After setShapes/publish, awaitingParentRef blocks stale parent snapshots that omit newly committed ids.
@@ -652,12 +686,23 @@ export function Chart({
       shapeFpCacheRef.current = { valid: true, prop: shapesPropRef.current, fp };
     }
     // Live open PnL labels depend on market price (not stored on the shape).
+    // Phase 1: Only include price when it changes meaningfully (>0.01% relative)
+    // to avoid full overlay redraw on every market tick. PnL labels still update
+    // on meaningful price moves.
     const mpx = marketRef.current.price;
     if (mpx != null && Number.isFinite(mpx)) {
       for (let i = 0; i < arr.length; i++) {
         const sh = arr[i]!;
         if (sh.kind === "position" && (sh as PositionShape).status === "open") {
-          fp += `|m${mpx}`;
+          const lastPrice = __trDrawLastPriceRef.current;
+          const relChange =
+            lastPrice === null ? 1 : Math.abs(mpx - lastPrice) / Math.abs(mpx);
+          if (relChange > 0.0001) {
+            // 0.01% threshold — PnL updates on meaningful moves, not every tick
+            __trDrawLastPriceRef.current = mpx;
+            fp += `|m${mpx.toFixed(6)}`;
+            __trDrawPerfRef.current.priceRedraws += 1;
+          }
           break;
         }
       }
@@ -701,9 +746,25 @@ export function Chart({
 
   /** Plot-area geometry reported by the chart (the overlay canvas also covers the price and time axes). */
   function readPaneInfo(): PaneInfo {
-    const info: PaneInfo = {};
     const hnd = handlesRef.current;
-    if (!hnd) return info;
+    if (!hnd) return {};
+    const canvas = overlayRef.current;
+    const canvasW = canvas ? canvas.clientWidth : 0;
+    const canvasH = canvas ? canvas.clientHeight : 0;
+    const now = performance.now();
+
+    // Phase 1: Return cached pane info if canvas dimensions haven't changed.
+    const cached = paneInfoCacheRef.current;
+    if (
+      cached &&
+      cached.canvasW === canvasW &&
+      cached.canvasH === canvasH &&
+      now - cached.time < 250 // cache valid for 250ms; invalidated on resize below
+    ) {
+      return cached.info;
+    }
+
+    const info: PaneInfo = {};
     try {
       const chart = hnd.chart as unknown as {
         paneSize?: (i?: number) => { width: number; height: number } | undefined;
@@ -723,6 +784,8 @@ export function Chart({
     } catch {
       /* chart not ready */
     }
+
+    paneInfoCacheRef.current = { info, time: now, canvasW, canvasH };
     return info;
   }
 
@@ -1315,8 +1378,35 @@ export function Chart({
   // Temporary dev-only diagnostics for coordinate mapping. Enable via
   // window.__trDrawDebug = true to log projection events without flooding production.
   const __trDrawDebug = (typeof window !== "undefined" && (window as any).__trDrawDebug) || false;
+  __trDrawDebugRef.current = __trDrawDebug;
   function __trDrawLog(...args: unknown[]) {
     if (__trDrawDebug) console.log("[tr-draw]", ...args);
+  }
+
+  function __trDrawPerfReport() {
+    if (!__trDrawDebugRef.current) return;
+    const p = __trDrawPerfRef.current;
+    const now = performance.now();
+    const intervalMs = now - p.lastReportTime;
+    if (intervalMs < 1000) return; // report at most once per second
+    const avgMs = p.redrawCalls > 0 ? (p.totalRedrawMs / p.redrawCalls).toFixed(2) : "0";
+    const skipRate =
+      p.redrawCalls + p.redrawSkips > 0
+        ? ((100 * p.redrawSkips) / (p.redrawCalls + p.redrawSkips)).toFixed(1) + "%"
+        : "0%";
+    console.log(
+      `[tr-draw perf] redraws=${p.redrawCalls} skips=${p.redrawSkips} (${skipRate}) ` +
+        `avgMs=${avgMs} shapes/redraw=${(p.shapesProcessed / Math.max(1, p.redrawCalls)).toFixed(1)} ` +
+        `wheel=${p.wheelRedraws} price=${p.priceRedraws} intervalMs=${intervalMs.toFixed(0)}`
+    );
+    // Reset counters
+    p.redrawCalls = 0;
+    p.redrawSkips = 0;
+    p.totalRedrawMs = 0;
+    p.wheelRedraws = 0;
+    p.priceRedraws = 0;
+    p.shapesProcessed = 0;
+    p.lastReportTime = now;
   }
 
   function toXY(p: ChartPoint): { x: number; y: number } | null {
@@ -1462,6 +1552,10 @@ export function Chart({
     const h = canvas.clientHeight;
     if (w < 2 || h < 2) return;
 
+    // Phase 1: Performance instrumentation (dev-only).
+    const perfStart = __trDrawDebugRef.current ? performance.now() : 0;
+    let shapesDrawn = 0;
+
     // P8: nothing to paint (no shapes, placement, or drag) — clear once then idle.
     const idleOverlay =
       shapesRef.current.length === 0 &&
@@ -1479,6 +1573,7 @@ export function Chart({
       ctx.setTransform(dpr0, 0, 0, dpr0, 0, 0);
       ctx.clearRect(0, 0, w, h);
       overlayPaintKeyRef.current = "__empty__";
+      __trDrawPerfReport();
       return;
     }
 
@@ -1490,9 +1585,12 @@ export function Chart({
     // which stays constant while the geometry actually changes each frame.
     if (paintKey === overlayPaintKeyRef.current && !isGeneralDrawingDrag(dragRef.current)) {
       dbg.skips += 1;
+      __trDrawPerfRef.current.redrawSkips += 1;
+      __trDrawPerfReport();
       return;
     }
     dbg.paints += 1;
+    __trDrawPerfRef.current.redrawCalls += 1;
     overlayPaintKeyRef.current = paintKey;
     const dpr = window.devicePixelRatio || 1;
     const needW = Math.floor(w * dpr);
@@ -1522,6 +1620,8 @@ export function Chart({
 
     for (const s of shapesRef.current) {
       if ("visible" in s && s.visible === false) continue;
+      // Phase 1: count shapes processed per redraw.
+      shapesDrawn += 1;
       ctx.setLineDash([]);
       // Professional drawing engine (trend/rect/measure/fib/channel/text)
       if (s.kind !== "position" && s.kind !== "hline" && s.kind !== "vline") {
@@ -1785,6 +1885,12 @@ export function Chart({
         ctx.stroke();
       }
     }
+    // Phase 1: report perf and record shapes processed.
+    __trDrawPerfRef.current.shapesProcessed += shapesDrawn;
+    if (__trDrawDebugRef.current && perfStart > 0) {
+      __trDrawPerfRef.current.totalRedrawMs += performance.now() - perfStart;
+    }
+    __trDrawPerfReport();
   }
 
 
@@ -2822,7 +2928,20 @@ export function Chart({
       endDrag();
       clearNativeCrosshair();
     });
-    el.addEventListener("wheel", () => redrawSoon(), { passive: true });
+    // Phase 1: Use rAF coalescing only — no immediate queueMicrotask redraw.
+    // Multiple wheel events within one frame produce at most one overlay redraw.
+    // __trDrawPerfRef tracks wheel-triggered redraws for debug reporting.
+    let wheelRedrawPending = false;
+    const onWheel = () => {
+      __trDrawPerfRef.current.wheelRedraws += 1;
+      if (wheelRedrawPending) return;
+      wheelRedrawPending = true;
+      scheduleRedraw();
+      requestAnimationFrame(() => {
+        wheelRedrawPending = false;
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: true });
 
     const onDblClick = (ev: MouseEvent) => {
       ev.preventDefault();
@@ -2943,6 +3062,8 @@ export function Chart({
       } catch {
         /* chart may be disposing */
       }
+      // Phase 1: Invalidate pane cache on resize so dimensions are re-queried.
+      paneInfoCacheRef.current = null;
     };
     const resizeObserver = new ResizeObserver(() => {
       retries = 0;
@@ -2955,6 +3076,8 @@ export function Chart({
     requestAnimationFrame(() => forceChartResize());
     // Fullscreen / orientation: LWC needs several retries while flex settles.
     const onFsOrOrient = () => {
+      // Phase 1: Invalidate pane cache on fullscreen/orientation change.
+      paneInfoCacheRef.current = null;
       const delays = [0, 16, 50, 100, 200, 400, 800];
       for (const ms of delays) {
         window.setTimeout(() => {
