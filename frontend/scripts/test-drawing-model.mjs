@@ -159,27 +159,36 @@ t("z-order helpers", () => {
 });
 
 console.log("hit-test");
+// ShapeHit includes CSS-pixel `distance` for nearest-wins ranking across overlapping drawings.
+// Assert on `part` (and finite distance) so tests stay valid after the ranking API.
+const partOf = (h) => (h == null ? null : h.part);
+const hitPart = (shape, x, y, opts) => {
+  const h = M.hitTestShape(shape, project, x, y, opts);
+  if (h != null) assert.equal(typeof h.distance, "number");
+  return partOf(h);
+};
 const tl = { id: "t", kind: "trendline", a: P(100, 100), b: P(200, 100) };
 t("trendline: unselected -> body only (first tap selects)", () => {
-  assert.deepEqual(M.hitTestShape(tl, project, 100, 100, O(false)), { part: "body" });
+  assert.equal(hitPart(tl, 100, 100, O(false)), "body");
 });
 t("trendline: selected endpoints", () => {
-  assert.deepEqual(M.hitTestShape(tl, project, 101, 101, O()), { part: "a" });
-  assert.deepEqual(M.hitTestShape(tl, project, 200, 100, O()), { part: "b" });
+  assert.equal(hitPart(tl, 101, 101, O()), "a");
+  assert.equal(hitPart(tl, 200, 100, O()), "b");
 });
 t("trendline: body near line, miss far away", () => {
-  assert.deepEqual(M.hitTestShape(tl, project, 150, 103, O()), { part: "body" });
-  assert.equal(M.hitTestShape(tl, project, 150, 130, O()), null);
+  assert.equal(hitPart(tl, 150, 103, O()), "body");
+  assert.equal(hitPart(tl, 150, 130, O()), null);
 });
 t("trendline: beyond B only hits when extendRight", () => {
-  assert.equal(M.hitTestShape(tl, project, 300, 100, O()), null);
-  assert.deepEqual(M.hitTestShape({ ...tl, extendRight: true }, project, 300, 100, O()), { part: "body" });
+  assert.equal(hitPart(tl, 300, 100, O()), null);
+  assert.equal(hitPart({ ...tl, extendRight: true }, 300, 100, O()), "body");
 });
 t("ray (legacy kind) behaves as extendRight", () => {
-  assert.deepEqual(M.hitTestShape({ id: "r", kind: "ray", a: P(100, 100), b: P(200, 100) }, project, 300, 100, O()), { part: "body" });
+  assert.equal(hitPart({ id: "r", kind: "ray", a: P(100, 100), b: P(200, 100) }, 300, 100, O()), "body");
 });
 t("locked shape exposes no handles", () => {
-  assert.deepEqual(M.hitTestShape({ ...tl, locked: true }, project, 100, 100, O()), { part: "body" });
+  // Locked still returns body (select-only); Chart skips drag when locked.
+  assert.equal(hitPart({ ...tl, locked: true }, 100, 100, O()), "body");
 });
 // rect on screen: x 100..200, y (200-150)=50 .. (200-100)=100
 t("rect: 4 corners + 4 edge handles when selected", () => {

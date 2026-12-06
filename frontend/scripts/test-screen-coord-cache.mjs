@@ -20,7 +20,7 @@ class ScreenCoordCache {
     this.clears += 1;
   }
   static key(time, price) {
-    return `${time.toFixed(3)}:${price.toFixed(6)}`;
+    return `${time}:${price}`;
   }
   getOrCompute(time, price, compute) {
     const k = ScreenCoordCache.key(time, price);
@@ -99,10 +99,10 @@ test("null projection is cached (avoid repeat miss work)", () => {
   assert.equal(c.hits, 1);
 });
 
-test("key precision groups sub-micro float noise on price", () => {
+test("key does not collide distinct prices", () => {
   const k1 = ScreenCoordCache.key(100, 1.234567891);
   const k2 = ScreenCoordCache.key(100, 1.234567892);
-  assert.equal(k1, k2);
+  assert.notEqual(k1, k2);
 });
 
 test("static paint independent of market price still holds with cache policy", () => {

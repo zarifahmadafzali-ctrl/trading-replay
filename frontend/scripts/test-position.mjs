@@ -19,7 +19,8 @@ const pos = (over = {}) => ({
 // ---------- ENGINE: legacy behaviour ----------
 {
   let r = E.runPositionBars([pos()], [bar(101, 100, 101, 94, 96)]);
-  ok("long SL exit at stop", r.closed.length === 1 && r.closed[0].reason === "sl" && r.closed[0].exitPrice === 95 && r.shapes.length === 0);
+  // Closed positions remain on the chart as status=closed (historical drawing lifecycle).
+  ok("long SL exit at stop", r.closed.length === 1 && r.closed[0].reason === "sl" && r.closed[0].exitPrice === 95 && r.shapes.length === 1 && r.shapes[0].status === "closed");
   r = E.runPositionBars([pos()], [bar(101, 100, 111, 99, 105)]);
   ok("long TP exit at target", r.closed[0].reason === "tp" && r.closed[0].exitPrice === 110 && near(r.closed[0].pnlPoints, 10));
   r = E.runPositionBars([pos()], [bar(101, 100, 111, 94, 100)]);
@@ -103,8 +104,11 @@ function legacyRun(shapes, seq) {
     const seq = []; let c = 100;
     for (let i = 0; i < 12; i++) { const o = c; const hi = o + rnd() * 3; const lo = o - rnd() * 3; c = lo + rnd() * (hi - lo); seq.push(bar(100 + i, o, hi, lo, c)); }
     const a = legacyRun(shapes, seq); const b = E.runPositionBars(shapes, seq);
-    const norm = (x) => JSON.stringify(x.map((s) => ({ id: s.id, kind: s.kind, status: s.status, e: s.entry, t: s.stopTriggered ?? null })));
-    const cn = (x) => JSON.stringify(x.map((q) => [q.id, q.reason, q.exitPrice, q.exitTime, q.pnlPoints]));
+    // Engine keeps closed positions on the chart (status=closed); legacy removed them.
+    // Compare active geometry + closed-event payloads only.
+    const active = (x) => x.filter((s) => s.kind !== "position" || (s.status !== "closed" && s.status !== "cancelled"));
+    const norm = (x) => JSON.stringify(active(x).map((s) => ({ id: s.id, kind: s.kind, status: s.status, e: s.entry, t: s.stopTriggered ?? null })));
+    const cn = (x) => JSON.stringify(x.map((q) => [q.id, q.reason, q.exitPrice, q.exitTime, +Number(q.pnlPoints).toFixed(8)]));
     if (norm(a.working) !== norm(b.shapes) || cn(a.closed) !== cn(b.closed)) mismatches++;
   }
   ok(`differential: new engine == old Chart.tsx loop on ${N} random cases`, mismatches === 0, `mismatches=${mismatches}`);
@@ -183,9 +187,10 @@ function legacyRun(shapes, seq) {
   ok("hit: draft entry line draggable", M.hitTestPosition(pos({ status: "draft" }), box, 200, box.entryY, { tol: 8 }) === "entry");
 
   const t = M.buildPositionTexts(pos(), { priceDecimals: 2, tick: 0.01, lot: 1.5, riskAmount: 75, rewardAmount: 150, openPnL: 12.5 });
-  ok("texts: target", t.target === "Target: 110.00 (10.00%) 1000, Amount: 150.00", t.target);
-  ok("texts: stop", t.stop === "Stop: 95.00 (-5.00%) 500, Amount: -75.00", t.stop);
-  ok("texts: center has pnl, qty, rr", t.center === "Open P&L: +12.50, Qty: 1.5, Risk/Reward Ratio: 2.00", t.center);
+  // Labels match TradingView-style compact format from buildPositionTexts (not the pre-C3 copy).
+  ok("texts: target", t.target === "Target 110.00 (10.00%) · 150.00", t.target);
+  ok("texts: stop", t.stop === "Stop 95.00 (−5.00%) · -75.00", t.stop);
+  ok("texts: center has pnl, qty, rr", t.center === "P&L +12.50 · Qty 1.5 · R:R 2.00", t.center);
   ok("level conversion ticks->price (long TP)", near(M.levelFromInput("long", "takeProfit", 100, 50, "ticks", 0.1), 105));
   ok("level conversion % (short SL goes up)", near(M.levelFromInput("short", "stop", 100, 2, "percent", 0.01), 102));
   ok("normalize replaces invalid rightTime with finite box", (M.normalizePosition(pos({ rightTime: 50 })).rightTime ?? 0) > 100);

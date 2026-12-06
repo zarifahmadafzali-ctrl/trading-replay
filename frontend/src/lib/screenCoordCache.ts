@@ -29,9 +29,12 @@ export class ScreenCoordCache {
     this.clears += 1;
   }
 
-  /** Stable key — fixed precision avoids float noise exploding the map. */
+  /**
+   * Collision-safe key: use the full JS number stringification (exact float bits as decimal).
+   * Avoid toFixed() rounding that could map two distinct anchors onto one entry.
+   */
   static key(time: number, price: number): string {
-    return `${time.toFixed(3)}:${price.toFixed(6)}`;
+    return `${time}:${price}`;
   }
 
   getOrCompute(time: number, price: number, compute: () => ScreenPt | null): ScreenPt | null {
