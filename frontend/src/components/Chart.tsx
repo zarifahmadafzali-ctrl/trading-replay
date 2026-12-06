@@ -42,6 +42,7 @@ import { canCommitTwoPoint, canCommitChannel, isValidAnchor } from "../lib/drawi
 import { crosshairMode, lwcMayWriteCrosshair } from "../lib/crosshairOwnership";
 import { drawShape } from "../lib/drawingRender";
 import { ScreenCoordCache } from "../lib/screenCoordCache";
+import { sharedTextMeasureCache } from "../lib/textMeasureCache";
 import { DrawingSettingsBar } from "./DrawingSettingsBar";
 import { PositionSettingsBar } from "./PositionSettingsBar";
 import { APP_VERSION } from "../lib/storageVersions";
@@ -833,8 +834,11 @@ export function Chart({
       const box = positionBox(pos as never, {
         xOf: (tm: number) => timeToX(tm),
         yOf: (pr: number) => {
-          const y = handles.candles.priceToCoordinate(pr);
-          return y == null || !Number.isFinite(y) ? null : y;
+          if (!Number.isFinite(pr)) return null;
+          return screenCoordCacheRef.current.getOrComputeY(pr, () => {
+            const y = handles.candles.priceToCoordinate(pr);
+            return y == null || !Number.isFinite(y) ? null : y;
+          });
         },
         w,
       });
@@ -1488,6 +1492,7 @@ export function Chart({
         ? ((100 * p.redrawSkips) / (p.redrawCalls + p.redrawSkips)).toFixed(1) + "%"
         : "0%";
     const cc = screenCoordCacheRef.current.stats();
+    const tm = sharedTextMeasureCache.stats();
     const hitRate =
       cc.hits + cc.misses > 0
         ? ((100 * cc.hits) / (cc.hits + cc.misses)).toFixed(1) + "%"
@@ -1497,6 +1502,7 @@ export function Chart({
         `avgMs=${avgMs} shapes/redraw=${(p.shapesProcessed / Math.max(1, p.redrawCalls)).toFixed(1)} ` +
         `wheel=${p.wheelRedraws} price=${p.priceRedraws} ` +
         `coordHits=${cc.hits} misses=${cc.misses} (${hitRate}) clears=${cc.clears} ` +
+        `textHits=${tm.hits} textMiss=${tm.misses} textEvict=${tm.evictions} ` +
         `intervalMs=${intervalMs.toFixed(0)}`
     );
     // Reset counters
@@ -1508,6 +1514,7 @@ export function Chart({
     p.shapesProcessed = 0;
     p.lastReportTime = now;
     screenCoordCacheRef.current.resetStats();
+    sharedTextMeasureCache.resetStats();
   }
 
   function toXYUncached(p: ChartPoint): { x: number; y: number } | null {
@@ -1550,7 +1557,7 @@ export function Chart({
   }
 
   /** Time → canvas X with logical extrapolation past the last bar (needed for position rightTime in the future). */
-  function timeToX(time: number): number | null {
+  function timeToXUncached(time: number): number | null {
     const handles = handlesRef.current;
     if (!handles) return null;
     let x = handles.chart.timeScale().timeToCoordinate(time as UTCTimestamp);
@@ -1573,6 +1580,12 @@ export function Chart({
     }
     if (x == null || !Number.isFinite(x)) return null;
     return x;
+  }
+
+  /** Phase 5: share X conversions with ScreenCoordCache (same generation as toXY). */
+  function timeToX(time: number): number | null {
+    if (!Number.isFinite(time)) return null;
+    return screenCoordCacheRef.current.getOrComputeX(time, () => timeToXUncached(time));
   }
 
   /** Screen pixel → continuous { time, price }. Never requires a candle at that price. */
@@ -1892,8 +1905,11 @@ export function Chart({
         const handles = handlesRef.current;
         if (!handles) continue;
         const toY = (price: number) => {
-          const y = handles.candles.priceToCoordinate(price);
-          return y == null || !Number.isFinite(y) ? null : y;
+          if (!Number.isFinite(price)) return null;
+          return screenCoordCacheRef.current.getOrComputeY(price, () => {
+            const y = handles.candles.priceToCoordinate(price);
+            return y == null || !Number.isFinite(y) ? null : y;
+          });
         };
         const box = positionBox(s as never, {
           xOf: (tm: number) => timeToX(tm),

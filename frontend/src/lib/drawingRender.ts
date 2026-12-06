@@ -10,6 +10,7 @@ import {
   channelParallel, clipLineToRect, dashFor, enabledFibLevels, fibPrice, formatDuration,
   measureStats, normalizeShape, resolveStyle, withAlpha,
 } from "./drawingModel";
+import { sharedTextMeasureCache } from "./textMeasureCache";
 
 export type RenderEnv = {
   project: (p: Pt) => Px | null;
@@ -93,7 +94,7 @@ function labelBox(
   ctx.setLineDash([]);
   ctx.font = FONT;
   const padX = 8, lineH = 16, padY = 5;
-  const w = Math.max(...lines.map((l) => ctx.measureText(l).width)) + padX * 2;
+  const w = Math.max(...lines.map((l) => sharedTextMeasureCache.measure(ctx, l))) + padX * 2;
   const h = lines.length * lineH + padY * 2 - 4;
   let bx = align === "center" ? x - w / 2 : align === "left" ? x : x - w;
   let by = y;
@@ -350,7 +351,7 @@ export function drawShape(ctx: CanvasRenderingContext2D, shape: DrawingShape, en
       const display = (s.text && s.text.trim()) ? s.text : "Text";
       const isPlaceholder = !(s.text && s.text.trim());
       ctx.font = `${fs}px -apple-system, Segoe UI, Roboto, sans-serif`;
-      const w = Math.max(48, ctx.measureText(display).width + 12);
+      const w = Math.max(48, sharedTextMeasureCache.measure(ctx, display) + 12);
       const h = fs + 10;
       const fillOp = Math.max(typeof st.fillOpacity === "number" ? st.fillOpacity : 0.85, 0.45);
       ctx.fillStyle = withAlpha(s.fillColor || "#131722", fillOp);

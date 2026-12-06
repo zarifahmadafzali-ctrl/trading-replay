@@ -10,6 +10,7 @@
  * - Selection handles: white fill + level color stroke (square on TP/SL, circle on entry).
  */
 import type { Box, PositionLike, PositionStyle, PositionTexts } from "./positionModel";
+import { sharedTextMeasureCache } from "./textMeasureCache";
 import { hexToRgba } from "./positionModel";
 
 export type DrawPositionOpts = {
@@ -67,7 +68,7 @@ function chip(
   ctx.font = `${fontSize}px -apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, Ubuntu, sans-serif`;
   const padX = 7;
   const hgt = fontSize + 7;
-  const tw = ctx.measureText(text).width;
+  const tw = sharedTextMeasureCache.measure(ctx, text);
   const bw = tw + padX * 2;
   let x =
     align === "center" ? cx - bw / 2 : cx;
@@ -143,7 +144,7 @@ function priceTag(
   ctx.font = `600 ${fontSize - 1}px -apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, Ubuntu, sans-serif`;
   const padX = 5;
   const hgt = fontSize + 5;
-  const tw = ctx.measureText(text).width;
+  const tw = sharedTextMeasureCache.measure(ctx, text);
   const bw = tw + padX * 2;
   let x = boxRight + 3;
   if (x + bw > canvasW - 2) x = canvasW - bw - 2;
