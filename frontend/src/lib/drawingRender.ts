@@ -1,6 +1,7 @@
 /**
  * Canvas painters for the drawing tools. No React, no lightweight-charts.
  * Chart.tsx calls drawShape() per shape inside redrawOverlay() with its own toXY as `project`.
+ * Phase 3: `project` may be backed by ScreenCoordCache (time+price → px) for the paint generation.
  * Returns false for kinds it does not own (hline / vline / position) so Chart keeps its legacy branch.
  * Selection never recolors the shape (TradingView style): it only adds white handles.
  */

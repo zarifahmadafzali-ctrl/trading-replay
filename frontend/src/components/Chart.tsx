@@ -41,6 +41,7 @@ import { shouldApplyParentShapes } from "../lib/shapesPropSync";
 import { canCommitTwoPoint, canCommitChannel, isValidAnchor } from "../lib/drawingGeometry";
 import { crosshairMode, lwcMayWriteCrosshair } from "../lib/crosshairOwnership";
 import { drawShape } from "../lib/drawingRender";
+import { ScreenCoordCache } from "../lib/screenCoordCache";
 import { DrawingSettingsBar } from "./DrawingSettingsBar";
 import { PositionSettingsBar } from "./PositionSettingsBar";
 import { APP_VERSION } from "../lib/storageVersions";
@@ -435,6 +436,8 @@ export function Chart({
   const dynOverlayRef = useRef<HTMLCanvasElement | null>(null);
   const dynRafRef = useRef<number | null>(null);
   const hoverShapeIdRef = useRef<string | null>(null);
+  /** Phase 3: per-projection screen coordinate cache (time+price → px). */
+  const screenCoordCacheRef = useRef(new ScreenCoordCache());
   const handlesRef = useRef<ChartHandles | null>(null);
   /** Track last series paint for incremental candle updates (P3). */
   const chartDataMetaRef = useRef<{
@@ -1484,10 +1487,17 @@ export function Chart({
       p.redrawCalls + p.redrawSkips > 0
         ? ((100 * p.redrawSkips) / (p.redrawCalls + p.redrawSkips)).toFixed(1) + "%"
         : "0%";
+    const cc = screenCoordCacheRef.current.stats();
+    const hitRate =
+      cc.hits + cc.misses > 0
+        ? ((100 * cc.hits) / (cc.hits + cc.misses)).toFixed(1) + "%"
+        : "n/a";
     console.log(
       `[tr-draw perf] redraws=${p.redrawCalls} skips=${p.redrawSkips} (${skipRate}) ` +
         `avgMs=${avgMs} shapes/redraw=${(p.shapesProcessed / Math.max(1, p.redrawCalls)).toFixed(1)} ` +
-        `wheel=${p.wheelRedraws} price=${p.priceRedraws} intervalMs=${intervalMs.toFixed(0)}`
+        `wheel=${p.wheelRedraws} price=${p.priceRedraws} ` +
+        `coordHits=${cc.hits} misses=${cc.misses} (${hitRate}) clears=${cc.clears} ` +
+        `intervalMs=${intervalMs.toFixed(0)}`
     );
     // Reset counters
     p.redrawCalls = 0;
@@ -1497,9 +1507,10 @@ export function Chart({
     p.priceRedraws = 0;
     p.shapesProcessed = 0;
     p.lastReportTime = now;
+    screenCoordCacheRef.current.resetStats();
   }
 
-  function toXY(p: ChartPoint): { x: number; y: number } | null {
+  function toXYUncached(p: ChartPoint): { x: number; y: number } | null {
     const handles = handlesRef.current;
     if (!handles) return null;
     let x = handles.chart.timeScale().timeToCoordinate(p.time as UTCTimestamp);
@@ -1530,6 +1541,12 @@ export function Chart({
     const y = handles.candles.priceToCoordinate(p.price);
     if (x == null || y == null || !Number.isFinite(x) || !Number.isFinite(y)) return null;
     return { x, y };
+  }
+
+  /** Phase 3: cached projection; anchors remain unix time + price in the model. */
+  function toXY(p: ChartPoint): { x: number; y: number } | null {
+    if (p == null || !Number.isFinite(p.time) || !Number.isFinite(p.price)) return null;
+    return screenCoordCacheRef.current.getOrCompute(p.time, p.price, () => toXYUncached(p));
   }
 
   /** Time → canvas X with logical extrapolation past the last bar (needed for position rightTime in the future). */
@@ -1682,6 +1699,8 @@ export function Chart({
     dbg.paints += 1;
     __trDrawPerfRef.current.redrawCalls += 1;
     overlayPaintKeyRef.current = paintKey;
+    // Phase 3: projection fingerprint changed → drop screen coords (anchors stay time/price).
+    screenCoordCacheRef.current.clear();
     const dpr = window.devicePixelRatio || 1;
     const needW = Math.floor(w * dpr);
     const needH = Math.floor(h * dpr);
@@ -3209,6 +3228,7 @@ export function Chart({
       if (dynRafRef.current != null) cancelAnimationFrame(dynRafRef.current);
       dynRafRef.current = null;
       hoverShapeIdRef.current = null;
+      screenCoordCacheRef.current.clear();
     };
   }, []);
 
