@@ -35,6 +35,7 @@ import {
   saveToolDefaults,
   constrainAnglePx,
   constrainSquarePx,
+  shapeBoundsPx,
 } from "../lib/drawingModel";
 import { mergeEngineShapeResult } from "../lib/chartShapesSync";
 import { shouldApplyParentShapes } from "../lib/shapesPropSync";
@@ -43,6 +44,16 @@ import { crosshairMode, lwcMayWriteCrosshair } from "../lib/crosshairOwnership";
 import { drawShape } from "../lib/drawingRender";
 import { ScreenCoordCache } from "../lib/screenCoordCache";
 import { sharedTextMeasureCache } from "../lib/textMeasureCache";
+import {
+  type DirtyRect,
+  boxToRect,
+  inflateRect,
+  unionRect,
+  intersectsRect,
+  clipRectToCanvas,
+  shouldFullRedraw,
+  splitPaintKey,
+} from "../lib/dirtyRegion";
 import { DrawingSettingsBar } from "./DrawingSettingsBar";
 import { PositionSettingsBar } from "./PositionSettingsBar";
 import { APP_VERSION } from "../lib/storageVersions";
@@ -439,6 +450,12 @@ export function Chart({
   const hoverShapeIdRef = useRef<string | null>(null);
   /** Phase 3: per-projection screen coordinate cache (time+price → px). */
   const screenCoordCacheRef = useRef(new ScreenCoordCache());
+  /** Phase 6: last known screen bounds per shape id (for dirty-region union). */
+  const shapeBoundsCacheRef = useRef(new Map<string, DirtyRect>());
+  const lastProjectionKeyRef = useRef<string>("");
+  const lastPreviewBoundsRef = useRef<DirtyRect | null>(null);
+  const prevHoverIdRef = useRef<string | null>(null);
+  const prevSelectedIdRef = useRef<string | null>(null);
   const handlesRef = useRef<ChartHandles | null>(null);
   /** Track last series paint for incremental candle updates (P3). */
   const chartDataMetaRef = useRef<{
@@ -1693,6 +1710,8 @@ export function Chart({
       ctx.setTransform(dpr0, 0, 0, dpr0, 0, 0);
       ctx.clearRect(0, 0, w, h);
       overlayPaintKeyRef.current = "__empty__";
+      shapeBoundsCacheRef.current.clear();
+      lastPreviewBoundsRef.current = null;
       __trDrawPerfReport();
       return;
     }
@@ -1711,37 +1730,156 @@ export function Chart({
     }
     dbg.paints += 1;
     __trDrawPerfRef.current.redrawCalls += 1;
+    const prevPaintKey = overlayPaintKeyRef.current;
     overlayPaintKeyRef.current = paintKey;
-    // Phase 3: projection fingerprint changed → drop screen coords (anchors stay time/price).
-    screenCoordCacheRef.current.clear();
+
+    const { projection: projKey } = splitPaintKey(paintKey);
+    const prevProj = prevPaintKey ? splitPaintKey(prevPaintKey).projection : "";
+    const projectionChanged =
+      !prevPaintKey ||
+      prevPaintKey === "__empty__" ||
+      prevProj !== projKey ||
+      lastProjectionKeyRef.current !== projKey;
+
+    // Phase 3/6: projection change invalidates coord + bounds caches.
+    if (projectionChanged) {
+      screenCoordCacheRef.current.clear();
+      shapeBoundsCacheRef.current.clear();
+      lastPreviewBoundsRef.current = null;
+    } else {
+      // Content-only change: keep axis caches warm; still refresh per-shape bounds after paint.
+    }
+    lastProjectionKeyRef.current = projKey;
+
     const dpr = window.devicePixelRatio || 1;
     const needW = Math.floor(w * dpr);
     const needH = Math.floor(h * dpr);
     if (canvas.width !== needW || canvas.height !== needH) {
       canvas.width = needW;
       canvas.height = needH;
-      // Buffer resize clears pixels — force this frame to paint even if key matched earlier.
       overlayPaintKeyRef.current = "";
+      screenCoordCacheRef.current.clear();
+      shapeBoundsCacheRef.current.clear();
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
 
     // Drawings live inside the plot area only (never over the price / time axes); "extend to the edge"
     // means the edge of the plot, not of the whole canvas.
     const pane = paneRect(w, h, readPaneInfo());
     const paneBounds = { w: pane.x + pane.w, h: pane.y + pane.h };
+
+    // Phase 6 dirty-region: only when projection is stable.
+    let dirty: DirtyRect | null = null;
+    let useDirty = false;
+    if (!projectionChanged && !capturingRef.current) {
+      const affected = new Set<string>();
+      const drag = dragRef.current;
+      if (drag?.id) affected.add(drag.id);
+      if (hoverShapeIdRef.current) affected.add(hoverShapeIdRef.current);
+      if (prevHoverIdRef.current) affected.add(prevHoverIdRef.current);
+      if (selectedShapeIdRef.current) affected.add(selectedShapeIdRef.current);
+      if (prevSelectedIdRef.current) affected.add(prevSelectedIdRef.current);
+
+      let region: DirtyRect | null = null;
+      for (const id of affected) {
+        region = unionRect(region, shapeBoundsCacheRef.current.get(id) ?? null);
+      }
+      // Current geometry bounds for affected ids (drag moves anchors every frame).
+      for (const s of shapesRef.current) {
+        if (!affected.has(s.id)) continue;
+        if (s.kind === "hline" || s.kind === "vline") {
+          region = { x: 0, y: 0, w, h };
+          break;
+        }
+        if (s.kind === "position") {
+          region = unionRect(region, shapeBoundsCacheRef.current.get(s.id) ?? null);
+          continue;
+        }
+        try {
+          const b = shapeBoundsPx(s as DrawingShape, toXY, paneBounds);
+          if (b) region = unionRect(region, inflateRect(boxToRect(b, 0), 14));
+        } catch {
+          /* */
+        }
+      }
+      region = unionRect(region, lastPreviewBoundsRef.current);
+      if (stepsRef.current.length === 1 && crosshairRef.current) {
+        try {
+          const a = stepsRef.current[0]!;
+          const bpt = crosshairRef.current;
+          const tool = drawToolRef.current;
+          const kind =
+            tool === "ray" || tool === "extended"
+              ? "trendline"
+              : tool === "rectangle" || tool === "measure" || tool === "fib" || tool === "trendline" || tool === "channel"
+                ? tool
+                : null;
+          if (kind === "channel") {
+            const c = { time: a.time, price: a.price + (bpt.price - a.price) * 0.25 };
+            const pb = shapeBoundsPx({ id: "__preview__", kind: "channel", a, b: bpt, c } as DrawingShape, toXY, paneBounds);
+            if (pb) region = unionRect(region, inflateRect(boxToRect(pb, 0), 16));
+          } else if (kind) {
+            const pb = shapeBoundsPx({ id: "__preview__", kind, a, b: bpt } as DrawingShape, toXY, paneBounds);
+            if (pb) region = unionRect(region, inflateRect(boxToRect(pb, 0), 16));
+          }
+        } catch {
+          /* */
+        }
+      }
+      const clipped = region ? clipRectToCanvas(inflateRect(region, 10), w, h) : null;
+      // Require an explicit affected set (or preview) — pure shape-fp changes fall back to full.
+      if (clipped && (affected.size > 0 || stepsRef.current.length > 0) && !shouldFullRedraw(clipped, w, h, 0.65)) {
+        dirty = clipped;
+        useDirty = true;
+      }
+    }
+
+    if (useDirty && dirty) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(dirty.x, dirty.y, dirty.w, dirty.h);
+      ctx.clip();
+      ctx.clearRect(dirty.x, dirty.y, dirty.w, dirty.h);
+      if (__trDrawDebugRef.current) {
+        const perf = __trDrawPerfRef.current as Record<string, number>;
+        perf.partialRedraws = (perf.partialRedraws || 0) + 1;
+      }
+    } else {
+      ctx.clearRect(0, 0, w, h);
+      if (__trDrawDebugRef.current) {
+        const perf = __trDrawPerfRef.current as Record<string, number>;
+        perf.fullRedraws = (perf.fullRedraws || 0) + 1;
+      }
+    }
+
     const drawClipped = (shape: DrawingShape, env: Parameters<typeof drawShape>[2]) => {
       ctx.save();
       ctx.beginPath();
-      ctx.rect(pane.x, pane.y, pane.w, pane.h);
+      if (useDirty && dirty) {
+        const x0 = Math.max(pane.x, dirty.x);
+        const y0 = Math.max(pane.y, dirty.y);
+        const x1 = Math.min(pane.x + pane.w, dirty.x + dirty.w);
+        const y1 = Math.min(pane.y + pane.h, dirty.y + dirty.h);
+        ctx.rect(x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0));
+      } else {
+        ctx.rect(pane.x, pane.y, pane.w, pane.h);
+      }
       ctx.clip();
       const handled = drawShape(ctx, shape, env);
       ctx.restore();
       return handled;
     };
 
+    const shapeIntersectsDirty = (s: { id: string; kind: string }): boolean => {
+      if (!useDirty || !dirty) return true;
+      const cached = shapeBoundsCacheRef.current.get(s.id);
+      if (!cached) return true; // unknown → include
+      return intersectsRect(cached, dirty);
+    };
+
     for (const s of shapesRef.current) {
       if ("visible" in s && s.visible === false) continue;
+      if (!shapeIntersectsDirty(s)) continue;
       // Phase 1: count shapes processed per redraw.
       shapesDrawn += 1;
       ctx.setLineDash([]);
@@ -2011,6 +2149,84 @@ export function Chart({
         ctx.stroke();
       }
     }
+    // Phase 6: refresh screen bounds cache for next dirty-region frame.
+    {
+      const nextBounds = new Map<string, DirtyRect>();
+      for (const s of shapesRef.current) {
+        if ("visible" in s && s.visible === false) continue;
+        if (s.kind === "hline" || s.kind === "vline") {
+          nextBounds.set(s.id, { x: 0, y: 0, w, h });
+          continue;
+        }
+        if (s.kind === "position") {
+          try {
+            const box = positionBox(s as never, {
+              xOf: (tm: number) => timeToX(tm),
+              yOf: (pr: number) => {
+                const y = handles.candles.priceToCoordinate(pr);
+                return y == null || !Number.isFinite(y) ? null : y;
+              },
+              w,
+            });
+            if (box) {
+              const y0 = Math.min(box.entryY, box.stopY, box.tpY);
+              const y1 = Math.max(box.entryY, box.stopY, box.tpY);
+              nextBounds.set(
+                s.id,
+                inflateRect(
+                  { x: box.x0, y: y0, w: Math.max(8, box.x1 - box.x0), h: Math.max(8, y1 - y0) },
+                  12
+                )
+              );
+            }
+          } catch {
+            /* */
+          }
+          continue;
+        }
+        try {
+          const b = shapeBoundsPx(s as DrawingShape, toXY, paneBounds);
+          if (b) nextBounds.set(s.id, inflateRect(boxToRect(b, 0), 10));
+        } catch {
+          /* */
+        }
+      }
+      shapeBoundsCacheRef.current = nextBounds;
+      prevHoverIdRef.current = hoverShapeIdRef.current;
+      prevSelectedIdRef.current = selectedShapeIdRef.current;
+
+      if (stepsRef.current.length === 1 && crosshairRef.current) {
+        try {
+          const a = stepsRef.current[0]!;
+          const bpt = crosshairRef.current;
+          const tool = drawToolRef.current;
+          const kind =
+            tool === "ray" || tool === "extended"
+              ? "trendline"
+              : tool === "rectangle" || tool === "measure" || tool === "fib" || tool === "trendline" || tool === "channel"
+                ? tool
+                : null;
+          if (kind === "channel") {
+            const c = { time: a.time, price: a.price + (bpt.price - a.price) * 0.25 };
+            const pb = shapeBoundsPx({ id: "__preview__", kind: "channel", a, b: bpt, c } as DrawingShape, toXY, paneBounds);
+            lastPreviewBoundsRef.current = pb ? inflateRect(boxToRect(pb, 0), 16) : null;
+          } else if (kind) {
+            const pb = shapeBoundsPx({ id: "__preview__", kind, a, b: bpt } as DrawingShape, toXY, paneBounds);
+            lastPreviewBoundsRef.current = pb ? inflateRect(boxToRect(pb, 0), 16) : null;
+          } else {
+            lastPreviewBoundsRef.current = null;
+          }
+        } catch {
+          lastPreviewBoundsRef.current = null;
+        }
+      } else {
+        lastPreviewBoundsRef.current = null;
+      }
+    }
+    if (useDirty && dirty) {
+      ctx.restore();
+    }
+
     // Phase 1: report perf and record shapes processed.
     __trDrawPerfRef.current.shapesProcessed += shapesDrawn;
     if (__trDrawDebugRef.current && perfStart > 0) {
@@ -3245,6 +3461,8 @@ export function Chart({
       dynRafRef.current = null;
       hoverShapeIdRef.current = null;
       screenCoordCacheRef.current.clear();
+      shapeBoundsCacheRef.current.clear();
+      lastPreviewBoundsRef.current = null;
     };
   }, []);
 
