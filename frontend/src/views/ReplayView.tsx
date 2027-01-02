@@ -1416,17 +1416,21 @@ export function ReplayView({ backendOnline }: { backendOnline: boolean | null })
     };
     const rMultEarly = rMultiple(closed.side, closed.entry.price, closed.stop.price, closed.exitPrice);
     const actualRiskEarly = num("actualRiskAmount") ?? num("riskAmount") ?? null;
+    // PnL from points x lot x pointValue (correct even if SL moved after
+    // fill); R x frozen risk amount is only a fallback.
+    const lotEarly = num("finalLot") ?? num("riskBasedLot");
+    const pvEarly = num("pointValue");
     const ccyEarly =
-      rMultEarly != null && actualRiskEarly != null && Number.isFinite(actualRiskEarly)
-        ? rMultEarly * actualRiskEarly
-        : null;
+      lotEarly != null && lotEarly > 0 && pvEarly != null && pvEarly > 0
+        ? closed.pnlPoints * pvEarly * lotEarly
+        : rMultEarly != null && actualRiskEarly != null && Number.isFinite(actualRiskEarly)
+          ? rMultEarly * actualRiskEarly
+          : null;
     const balBefore = num("balanceBefore") ?? num("balance") ?? acc?.balance;
     const balAfter =
       balBefore != null && ccyEarly != null && Number.isFinite(ccyEarly) ? balBefore + ccyEarly : null;
     const rewardAmt =
-      rMultEarly != null && actualRiskEarly != null && rMultEarly > 0
-        ? rMultEarly * actualRiskEarly
-        : null;
+      ccyEarly != null && ccyEarly > 0 ? ccyEarly : null;
     const propSnap = (snap as any)?.propRuleSnapshot;
 
     const entryBasis =
@@ -1592,8 +1596,13 @@ export function ReplayView({ backendOnline }: { backendOnline: boolean | null })
           pnlPoints: tr.pnlPoints,
           finalLot: tr.finalLot,
         }));
-        // De-dupe by exitTime+accountId+entryTime if the just-closed trade was already appended async
-        const allTrades = [...priorLike, tradeLike];
+        // The just-closed trade was already appended above, so it is inside
+        // priorLike; appending tradeLike again double-counted it in prop
+        // daily-loss / profit-target / consistency evaluation.
+        const alreadyCounted = (priorRaw || []).some(
+          (tr: any) => tr.id === localTrade.id || tr.tradeId === localTrade.tradeId
+        );
+        const allTrades = alreadyCounted ? priorLike : [...priorLike, tradeLike];
 
         let nextAccounts = (full.accounts || []).map((a) => {
           if (a.accountId !== ownerId) return a;

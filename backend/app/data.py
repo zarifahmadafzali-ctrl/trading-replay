@@ -32,9 +32,16 @@ def keyfile(key: str) -> Path:
 
 def save(key: str, value) -> None:
     p = keyfile(key)
-    tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(value, separators=(",", ":")), encoding="utf-8")
-    tmp.replace(p)
+    # Unique tmp name per writer: a shared "<key>.json.tmp" made concurrent
+    # saves crash (FileNotFoundError on replace) or interleave content.
+    import uuid
+
+    tmp = p.with_name(f"{p.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(value, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(p)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def load(key: str, default=None):
@@ -43,7 +50,15 @@ def load(key: str, default=None):
         return [] if default is None else default
     try:
         return json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except json.JSONDecodeError:
+        # Preserve the corrupt file instead of silently treating it as empty
+        # and letting the next save overwrite the user's data for good.
+        try:
+            p.replace(p.with_name(p.name + ".corrupt"))
+        except OSError:
+            pass
+        return [] if default is None else default
+    except OSError:
         return [] if default is None else default
 
 
@@ -163,8 +178,11 @@ def verified_days_in_range(symbol: str, start: str, end: str) -> dict:
     while d <= e:
         iso = d.isoformat()
         meta = load_day_meta(symbol, iso)
-        rows = load_day(symbol, iso)
-        bars = len(rows) if rows else 0
+        if meta is not None and isinstance(meta.get("bars1s"), int):
+            bars = meta["bars1s"]
+        else:
+            rows = load_day(symbol, iso)
+            bars = len(rows) if rows else 0
         if meta:
             cls = meta.get("classification")
             detail = {

@@ -16,7 +16,7 @@ function ok(n, c) {
 
 ok("format version", /JOURNAL_BACKUP_FORMAT_VERSION = 1/.test(src));
 ok("buildJournalBackupZip", /export function buildJournalBackupZip/.test(src));
-ok("parseJournalBackupZip", /export function parseJournalBackupZip/.test(src));
+ok("parseJournalBackupZip", /export (async )?function parseJournalBackupZip/.test(src));
 ok("merge replace", /ImportMode = "merge" \| "replace"/.test(src));
 ok("writeZipStored", /export function writeZipStored/.test(zip));
 ok("attachments path", /attachments\/trade_/.test(src));

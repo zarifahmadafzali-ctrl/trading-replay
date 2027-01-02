@@ -10,7 +10,8 @@ def aggregate(rows, seconds: int):
         raise ValueError("seconds must be positive")
 
     buckets: dict[int, list] = {}
-    for row in rows:
+    # Open/close depend on order; never trust the caller/file to be sorted.
+    for row in sorted(rows, key=lambda r: r["time"]):
         bucket_key = (int(row["time"]) // seconds) * seconds
         if bucket_key not in buckets:
             buckets[bucket_key] = [

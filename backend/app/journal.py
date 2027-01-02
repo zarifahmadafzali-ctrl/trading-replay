@@ -5,20 +5,29 @@ this is a single-user local app. A "trade" here is a completed round-trip
 (entry + exit) that the user records themselves; it isn't wired to the
 replay/position-drafting flow in Chart.tsx yet, so logging is manual for now.
 """
+import math
 import uuid
-from typing import Optional
+from typing import Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 
 class TradeIn(BaseModel):
     symbol: str
-    direction: str  # "long" | "short"
-    entry_price: float
-    exit_price: float
-    size: float = 1.0
-    stop_price: Optional[float] = None
-    take_profit_price: Optional[float] = None
+    # Anything other than long/short used to be silently computed as short.
+    direction: Literal["long", "short"]
+    entry_price: float = Field(gt=0)
+    exit_price: float = Field(gt=0)
+    size: float = Field(default=1.0, gt=0)
+    stop_price: Optional[float] = Field(default=None, gt=0)
+    take_profit_price: Optional[float] = Field(default=None, gt=0)
+
+    @field_validator("entry_price", "exit_price", "size", "stop_price", "take_profit_price")
+    @classmethod
+    def _finite(cls, v):
+        if v is not None and not math.isfinite(v):
+            raise ValueError("must be finite")
+        return v
     opened_at: Optional[float] = None
     closed_at: Optional[float] = None
     notes: str = ""
@@ -43,17 +52,24 @@ def compute_stats(trades: list[dict]) -> dict:
     losses = 0
 
     for t in trades:
-        entry = t["entry_price"]
-        exit_ = t["exit_price"]
+        if not isinstance(t, dict):
+            continue
+        try:
+            entry = float(t["entry_price"])
+            exit_ = float(t["exit_price"])
+        except (KeyError, TypeError, ValueError):
+            continue
         stop = t.get("stop_price")
-        direction = t["direction"]
+        direction = t.get("direction")
 
         if direction == "long":
             pnl = exit_ - entry
             risk = (entry - stop) if stop else None
-        else:
+        elif direction == "short":
             pnl = entry - exit_
             risk = (stop - entry) if stop else None
+        else:
+            continue
 
         r = (pnl / risk) if risk and risk > 0 else None
 

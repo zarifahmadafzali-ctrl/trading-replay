@@ -1,5 +1,8 @@
 from datetime import date, timedelta
 import asyncio
+import os
+import re
+import threading
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
@@ -22,7 +25,44 @@ from .journal import TradeIn, compute_stats, new_trade_record
 from .providers.dukascopy import download_day_hours, ticks_to_seconds
 
 app = FastAPI(title="Trading Replay Data Engine", version="3.16.7")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+# Set TR_CORS_ORIGINS to a comma-separated allowlist in production
+# (e.g. "https://your-pwa.example"). Default stays "*" for local dev only;
+# there is no authentication on these endpoints, so do not expose the
+# backend publicly without restricting origins and adding auth.
+_cors = [o.strip() for o in os.getenv("TR_CORS_ORIGINS", "*").split(",") if o.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=_cors or ["*"], allow_methods=["*"], allow_headers=["*"])
+
+# Serializes load-modify-save on journal/watchlist/sessions so concurrent
+# requests cannot lose each other's updates.
+_store_lock = threading.Lock()
+
+_SYMBOL_RE = re.compile(r"^[A-Za-z0-9._/-]{1,32}$")
+
+
+def _check_symbol(symbol: str) -> str:
+    if not _SYMBOL_RE.match(symbol or ""):
+        raise HTTPException(400, "Invalid symbol")
+    return symbol
+
+
+def _parse_range(start: str | None, end: str | None, max_days: int):
+    """Validate an optional ISO date range; returns (start, end) or (None, None)."""
+    start = start or None
+    end = end or None
+    if (start is None) != (end is None):
+        raise HTTPException(400, "start and end must be given together")
+    if start is None:
+        return None, None
+    try:
+        s = date.fromisoformat(start)
+        e = date.fromisoformat(end)
+    except ValueError as exc:
+        raise HTTPException(400, "Dates must use YYYY-MM-DD") from exc
+    if e < s:
+        raise HTTPException(400, "end must not be before start")
+    if (e - s).days > max_days:
+        raise HTTPException(400, f"Maximum range is {max_days} days")
+    return s.isoformat(), e.isoformat()
 
 # Serialize sync jobs so two clients cannot hammer Dukascopy at once.
 _sync_lock = asyncio.Lock()
@@ -42,8 +82,11 @@ def status(symbol: str, start: str, end: str):
         raise HTTPException(400, "Invalid ISO date") from exc
     if e < s:
         raise HTTPException(400, "end must not be before start")
+    if (e - s).days > 3660:
+        raise HTTPException(400, "Maximum status range is 3660 days")
+    _check_symbol(symbol)
 
-    info = verified_days_in_range(symbol, start, end)
+    info = verified_days_in_range(symbol, s.isoformat(), e.isoformat())
     # Complete only when every day is SUCCESS (with bars) or EXPECTED_EMPTY — never FAILED/MISSING
     complete = (
         len(info["failed"]) == 0
@@ -58,7 +101,7 @@ def status(symbol: str, start: str, end: str):
         "symbol": symbol,
         "start": start,
         "end": end,
-        "has_1s_cache": complete and usable_bars >= 0,  # complete range classification
+        "has_1s_cache": complete and usable_bars > 0,
         "backend_verified": complete,
         "sync_in_progress": _sync_lock.locked(),
         "usable_bars": usable_bars,
@@ -105,12 +148,14 @@ def bars_day(symbol: str = Query(...), day: str = Query(...)):
 
 @app.get("/api/bars")
 def bars(symbol: str = "EURUSD", seconds: int = 60, start: str | None = None, end: str | None = None):
-    if seconds <= 0:
-        raise HTTPException(400, "seconds must be positive")
+    if seconds <= 0 or seconds > 86400:
+        raise HTTPException(400, "seconds must be between 1 and 86400")
+    _check_symbol(symbol)
+    start, end = _parse_range(start, end, 366)
     rows = load_1s_range(symbol, start, end)
     if rows:
         return {"symbol": symbol, "source": "1s-ticks", "seconds": seconds, "bars": aggregate(rows, seconds)}
-    if seconds >= 60 and not start and not end:
+    if seconds >= 60 and seconds % 60 == 0 and not start and not end:
         legacy = load(f"{symbol}_60s", [])
         if legacy:
             return {"symbol": symbol, "source": "legacy-1m", "seconds": seconds, "bars": aggregate(legacy, seconds)}
@@ -128,6 +173,11 @@ async def sync(symbol: str = Query(...), start: str = Query(...), end: str = Que
         raise HTTPException(400, "end must not be before start")
     if (e0 - d0).days > 366:
         raise HTTPException(400, "Maximum sync range is 366 days")
+    _check_symbol(symbol)
+    if d0 > date.today():
+        # Future days 404 at Dukascopy and would be saved as EXPECTED_EMPTY
+        # and skipped forever, even after the data exists.
+        raise HTTPException(400, "start must not be in the future")
 
     if _sync_lock.locked():
         raise HTTPException(409, "Another sync is already running. Wait for it to finish.")
@@ -212,6 +262,24 @@ async def sync(symbol: str = Query(...), start: str = Query(...), end: str = Que
                         "failedHours": day_res["failedHours"],
                     })
                 elif classification == "EXPECTED_EMPTY":
+                    existing = load_day(symbol, iso)
+                    if existing and len(existing) > 0:
+                        # An empty response must never erase previously
+                        # downloaded bars (outage/alias change returns 404s).
+                        meta["classification"] = "SUCCESS"
+                        meta["bars1s"] = len(existing)
+                        meta["note"] = "kept previous bars after empty re-download"
+                        save_day(symbol, iso, existing, meta)
+                        report["day_results"].append({
+                            "date": iso,
+                            "status": "SUCCESS",
+                            "ticks": None,
+                            "bars1s": len(existing),
+                            "note": "kept previous",
+                        })
+                        report["log"].append(f"{iso} EXPECTED_EMPTY but kept previous bars={len(existing)}")
+                        d += timedelta(days=1)
+                        continue
                     # Persist empty shard + meta so re-sync can skip weekends/holidays
                     save_day(symbol, iso, [], meta)
                     report["day_results"].append({
@@ -241,13 +309,15 @@ async def sync(symbol: str = Query(...), start: str = Query(...), end: str = Que
                         })
                         report["log"].append(f"{iso} FAILED download but kept previous bars={len(existing)}")
                     else:
-                        # No good data — mark FAILED, do not invent empty complete
-                        save_day(symbol, iso, [], meta)
+                        # No previous good data. Keep whatever partial bars
+                        # downloaded, but meta stays FAILED so the day is
+                        # re-downloaded next sync instead of verified.
+                        save_day(symbol, iso, one_second, meta)
                         report["day_results"].append({
                             "date": iso,
                             "status": "FAILED",
                             "ticks": tick_count,
-                            "bars1s": 0,
+                            "bars1s": len(one_second),
                             "successfulHours": day_res["successfulHours"],
                             "failedHours": day_res["failedHours"],
                         })
@@ -280,6 +350,10 @@ async def sync(symbol: str = Query(...), start: str = Query(...), end: str = Que
 
 @app.post("/api/data/aggregate")
 def make_timeframe(symbol: str, seconds: int, start: str | None = None, end: str | None = None):
+    if seconds <= 0 or seconds > 86400:
+        raise HTTPException(400, "seconds must be between 1 and 86400")
+    _check_symbol(symbol)
+    start, end = _parse_range(start, end, 366)
     one_second = load_1s_range(symbol, start, end)
     if not one_second:
         raise HTTPException(404, "No 1-second source data for this range.")
@@ -311,16 +385,18 @@ def journal_stats():
 
 @app.post("/api/journal")
 def journal_add(body: TradeIn):
-    trades = load("journal", [])
-    trades.append(new_trade_record(body))
-    save("journal", trades)
+    with _store_lock:
+        trades = load("journal", [])
+        trades.append(new_trade_record(body))
+        save("journal", trades)
     return {"ok": True, "trades": trades}
 
 
 @app.delete("/api/journal/{trade_id}")
 def journal_delete(trade_id: str):
-    trades = [t for t in load("journal", []) if t.get("id") != trade_id]
-    save("journal", trades)
+    with _store_lock:
+        trades = [t for t in load("journal", []) if isinstance(t, dict) and t.get("id") != trade_id]
+        save("journal", trades)
     return {"ok": True, "trades": trades}
 
 
@@ -331,16 +407,18 @@ def watchlist_get():
 
 @app.post("/api/watchlist")
 def watchlist_add(item: dict):
-    items = load("watchlist", [])
-    items.append(item)
-    save("watchlist", items)
+    with _store_lock:
+        items = load("watchlist", [])
+        items.append(item)
+        save("watchlist", items)
     return {"ok": True, "items": items}
 
 
 @app.delete("/api/watchlist/{symbol}")
 def watchlist_del(symbol: str):
-    items = [i for i in load("watchlist", []) if i.get("symbol") != symbol]
-    save("watchlist", items)
+    with _store_lock:
+        items = [i for i in load("watchlist", []) if not (isinstance(i, dict) and i.get("symbol") == symbol)]
+        save("watchlist", items)
     return {"ok": True, "items": items}
 
 
@@ -351,15 +429,19 @@ def sessions_get():
 
 @app.post("/api/sessions")
 def sessions_save(session: dict):
-    sessions = load("sessions", [])
-    sessions = [s for s in sessions if s.get("name") != session.get("name")]
-    sessions.append(session)
-    save("sessions", sessions)
+    if not session.get("name"):
+        raise HTTPException(400, "session name is required")
+    with _store_lock:
+        sessions = load("sessions", [])
+        sessions = [s for s in sessions if not (isinstance(s, dict) and s.get("name") == session.get("name"))]
+        sessions.append(session)
+        save("sessions", sessions)
     return {"ok": True, "sessions": sessions}
 
 
 @app.delete("/api/sessions/{name}")
 def sessions_del(name: str):
-    sessions = [s for s in load("sessions", []) if s.get("name") != name]
-    save("sessions", sessions)
+    with _store_lock:
+        sessions = [s for s in load("sessions", []) if not (isinstance(s, dict) and s.get("name") == name)]
+        save("sessions", sessions)
     return {"ok": True, "sessions": sessions}

@@ -88,7 +88,8 @@ const near = (a, b, e = 1e-6) => Math.abs(a - b) < e;
   const drained = RM.calculateRisk({ account, instrument, riskPercent: 1, side: "long", usedMargin: 1e9, entryPrice: 2000, stopPrice: 1980, takeProfitPrice: 2020, riskMode: "percent_equity" });
   ok("riskModel fix: zero free margin blocks", drained.finalLot === null && drained.insufficientVolume === true);
   const normal = calc({ entryPrice: 2000, stopPrice: 1980, takeProfitPrice: 2020, riskMode: "percent_equity" });
-  ok("riskModel fix: normal sizing unchanged (5 lots, $100 risk)", normal.finalLot === 5 && near(normal.actualRiskAmount, 100), JSON.stringify([normal.finalLot, normal.actualRiskAmount]));
+  // XAUUSD pointValue is $100 per $1 move per lot: $100 risk / ($20 SL x $100) = 0.05 lots.
+  ok("riskModel fix: normal gold sizing (0.05 lots, $100 risk)", near(normal.finalLot, 0.05, 1e-9) && near(normal.actualRiskAmount, 100), JSON.stringify([normal.finalLot, normal.actualRiskAmount]));
   const fz2 = S.freezeSizing(small, 1);
   ok("freeze blocks Confirm on that shortfall with the model's reason", fz2.blocked && /free margin/i.test(fz2.reason || ""));
 }

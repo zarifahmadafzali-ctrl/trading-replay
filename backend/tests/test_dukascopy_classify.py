@@ -32,7 +32,7 @@ def test_zero_based_month_in_url():
         assert "/2026/05/11/" in url, url
         assert "USA30IDXUSD" in url
 
-    asyncio.get_event_loop().run_until_complete(run())
+    asyncio.run(run())
 
 
 def test_429_retries_then_failed():
@@ -56,7 +56,7 @@ def test_429_retries_then_failed():
         assert r["attempts"] >= 4
         assert client.get.call_count >= 4
 
-    asyncio.get_event_loop().run_until_complete(run())
+    asyncio.run(run())
 
 
 def test_404_is_expected_empty():
@@ -69,7 +69,7 @@ def test_404_is_expected_empty():
         r = await dk.ticks("US30", date(2026, 6, 13), 0, client)
         assert r["classification"] == "EXPECTED_EMPTY"
 
-    asyncio.get_event_loop().run_until_complete(run())
+    asyncio.run(run())
 
 
 def test_day_failed_prevents_verified(tmp_path, monkeypatch):

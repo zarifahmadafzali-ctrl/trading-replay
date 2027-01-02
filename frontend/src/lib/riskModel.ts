@@ -274,8 +274,10 @@ export function defaultInstrument(symbol: string): InstrumentSpec {
       contractSize: 100,
       tickSize: 0.01,
       tickValue: 1,
-      pointValue: 1,
-      pipValue: 1,
+      // pointValue = currency per 1.0 price move per lot = tickValue/tickSize.
+      // Gold: 0.01 tick x 100 oz = $1/tick, so $100 per $1 move per lot.
+      pointValue: 100,
+      pipValue: 10,
       minLot: 0.01,
       maxLot: 50,
       lotStep: 0.01,
@@ -286,7 +288,7 @@ export function defaultInstrument(symbol: string): InstrumentSpec {
       symbol: s,
       contractSize: 1,
       tickSize: 0.01,
-      tickValue: 1,
+      tickValue: 0.01,
       pointValue: 1,
       pipValue: 1,
       minLot: 0.01,
@@ -299,7 +301,8 @@ export function defaultInstrument(symbol: string): InstrumentSpec {
     contractSize: 100000,
     tickSize: 0.00001,
     tickValue: 1,
-    pointValue: 10,
+    // 1.0 price move x 100,000 contract = 100,000; pip (0.0001) = 10.
+    pointValue: 100000,
     pipValue: 10,
     minLot: 0.01,
     maxLot: 100,
@@ -405,7 +408,7 @@ export function calculateRisk(input: RiskCalcInput): RiskCalcResult {
   // v3.41.0 — resolve sizing mode (account default + per-call override)
   const riskMode: RiskMode =
     input.riskMode || account.riskMode || "percent_equity";
-  const riskPct = Math.max(0, riskPercent);
+  const riskPct = Number.isFinite(riskPercent) ? Math.max(0, riskPercent) : 0;
   const fixedMoney =
     input.fixedRiskAmount != null && Number.isFinite(input.fixedRiskAmount)
       ? Math.max(0, input.fixedRiskAmount)
@@ -482,6 +485,18 @@ export function calculateRisk(input: RiskCalcInput): RiskCalcResult {
     if (!(marginMaxLot > 0)) {
       insufficientVolume = true;
       volumeBlockReason = "Not enough free margin for the minimum lot.";
+    } else if (!(riskBasedLot != null && riskBasedLot > 0)) {
+      // A risk/fixed lot below the minimum (or zero/NaN risk) must BLOCK the
+      // order. Dropping it from `candidates` used to size the trade at the
+      // margin maximum instead — risking many times the intended amount.
+      insufficientVolume = true;
+      volumeBlockReason =
+        riskMode === "fixed_lot"
+          ? "Fixed lot is below the minimum lot or is not set."
+          : "Risk amount is too small for the minimum lot at this stop distance.";
+    } else if (!(accMax > 0)) {
+      insufficientVolume = true;
+      volumeBlockReason = "Account maximum lot is zero.";
     } else if (candidates.length) {
       const rawFinal = Math.min(...candidates);
       finalLot = roundDownToStep(rawFinal, step, effectiveMin);
@@ -577,6 +592,24 @@ export function currencyPnLFromTradeFields(opts: {
   riskBasedLot?: number | null;
   pointValue?: number | null;
 }): number {
+  // Prefer points x lot x pointValue: it stays correct when the stop was
+  // moved after entry. R x actualRiskAmount is only equal to true PnL when
+  // R was measured against the ORIGINAL stop; R here is measured against the
+  // stop at close, while actualRiskAmount is frozen at fill.
+  const lot = opts.finalLot ?? opts.riskBasedLot;
+  const pv = opts.pointValue;
+  if (
+    opts.pnlPoints != null &&
+    Number.isFinite(opts.pnlPoints) &&
+    lot != null &&
+    Number.isFinite(lot) &&
+    lot > 0 &&
+    pv != null &&
+    Number.isFinite(pv) &&
+    pv > 0
+  ) {
+    return opts.pnlPoints * pv * lot;
+  }
   if (
     opts.rMultiple != null &&
     Number.isFinite(opts.rMultiple) &&
@@ -592,18 +625,6 @@ export function currencyPnLFromTradeFields(opts: {
     Number.isFinite(opts.riskAmount)
   ) {
     return opts.rMultiple * opts.riskAmount;
-  }
-  const lot = opts.finalLot ?? opts.riskBasedLot;
-  const pv = opts.pointValue;
-  if (
-    opts.pnlPoints != null &&
-    Number.isFinite(opts.pnlPoints) &&
-    lot != null &&
-    Number.isFinite(lot) &&
-    pv != null &&
-    Number.isFinite(pv)
-  ) {
-    return opts.pnlPoints * pv * lot;
   }
   // Explicit: no silent lot=1 if lot unknown
   return 0;

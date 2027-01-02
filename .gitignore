@@ -9,3 +9,9 @@ dist/
 !**/icons/**
 **/updater*.key
 .tauri/
+
+# Python backend local state
+backend/venv/
+__pycache__/
+*.pyc
+backend/market_data/

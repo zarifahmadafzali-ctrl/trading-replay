@@ -250,6 +250,11 @@ export async function importBackup(
         });
       }
 
+      const bundleHasTrades =
+        Array.isArray((bundle as any).trades) ||
+        Array.isArray((bundle as any).journal) ||
+        Array.isArray((bundle as any).sessionTrades) ||
+        Array.isArray((bundle as any).journalTrades);
       const rawTrades = extractBundleTrades(bundle as unknown as Record<string, unknown>);
       const normalized = rawTrades.map((t) =>
         normalizeJournalTrade({
@@ -258,9 +263,11 @@ export async function importBackup(
         } as Partial<JournalTrade> & Record<string, unknown>)
       );
 
-      // Prefer direct adapter writes so SQLite and IndexedDB share the same import path.
-      await adapter.putTrades(id, normalized);
-      if (!storage) {
+      // Only overwrite trades when the bundle actually carries a trades
+      // field; an older/partial backup without one used to erase the
+      // existing journal for this session.
+      if (bundleHasTrades) await adapter.putTrades(id, normalized);
+      if (!storage && bundleHasTrades) {
         // Keep journal helper path warm for web listeners / audit when using default adapter.
         try {
           await saveJournalForSession(id, normalized);
@@ -284,14 +291,14 @@ export async function importBackup(
         } else {
           tradesRestored += verified2.length;
         }
-      } else {
+      } else if (bundleHasTrades) {
         tradesRestored += verified.length;
         if (normalized.length > 0 && verified.length < normalized.length) {
           errors.push(`Session ${id}: restored ${verified.length}/${normalized.length} trades`);
         }
       }
 
-      await adapter.putShapes(id, Array.isArray(bundle.shapes) ? bundle.shapes : []);
+      if (Array.isArray(bundle.shapes)) await adapter.putShapes(id, bundle.shapes);
       existingIds.add(id);
       sessionIds.push(id);
       imported++;

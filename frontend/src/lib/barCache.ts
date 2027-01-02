@@ -222,7 +222,18 @@ export async function cachePutBars(symbol: string, bars: Bar[]): Promise<number>
     arr.push(b);
   }
   for (const [day, dayBars] of byDay) {
-    await cachePutDay(symbol, day, dayBars, { classification: "SUCCESS", complete: true });
+    // Merge with any existing shard instead of replacing it: callers pass
+    // partial windows (first/last day truncated), and replacing used to
+    // destroy the rest of a complete day while marking it complete.
+    const existing = await cacheGetDayRow(symbol, day);
+    const existingBars = existing?.bars?.length ? existing.bars : [];
+    const merged = existingBars.length ? [...existingBars, ...dayBars] : dayBars;
+    const wasComplete = Boolean(existing?.complete && existingBars.length);
+    await cachePutDay(symbol, day, merged, {
+      classification: "SUCCESS",
+      // A partial window alone does not prove the day is complete.
+      complete: wasComplete,
+    });
   }
   return byDay.size;
 }

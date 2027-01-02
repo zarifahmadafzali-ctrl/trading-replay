@@ -92,7 +92,9 @@ export function SessionView({ backendOnline }: { backendOnline: boolean | null }
   const [propFirm, setPropFirm] = useState<PropFirmConfig>(() => defaultPropFirm());
 
   useEffect(() => {
-    setInstrument((prev) => ({ ...defaultInstrument(symbol), ...prev, symbol }));
+    // Reset to the new symbol's defaults; spreading prev last kept the old
+    // symbol's contract/tick/point values (e.g. US30 specs on EURUSD).
+    setInstrument(defaultInstrument(symbol));
   }, [symbol]);
 
   useEffect(() => {

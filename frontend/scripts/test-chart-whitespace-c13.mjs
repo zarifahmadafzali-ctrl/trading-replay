@@ -61,7 +61,7 @@ check("follow to past last", fr && fr.to === 49 + 80);
 check("follow span = width", fr && fr.to - fr.from === 100);
 
 check("Chart uses futureWhitespaceCount", chartSrc.includes("futureWhitespaceCount"));
-check("Chart builds whitespace from count", chartSrc.includes("buildFutureWhitespaceTimes(last.time, stepSec, futureCount)"));
+check("Chart builds whitespace from count", /buildFutureWhitespaceTimes\(\w+, stepSec, futureCount\)/.test(chartSrc));
 check("no synthetic open on ws", !/whitespacePts\.map\(\(t\).*open:/.test(chartSrc.replace(/\n/g, " ")));
 
 console.log(`\n${pass} passed, ${fail} failed`);

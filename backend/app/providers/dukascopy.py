@@ -29,8 +29,20 @@ def normalize_symbol(symbol: str) -> str:
     return ALIASES.get(sym, sym)
 
 
+# Large crypto CFDs are published with 1 decimal place.
+DIV_10 = {"BTCUSD", "ETHUSD"}
+
+
 def point_divisor(sym: str) -> float:
-    return 1000.0 if sym in DIV_1000 else 100000.0
+    # Dukascopy integer prices: JPY pairs and metals/indices in DIV_1000 use
+    # 3 decimals, large crypto 1 decimal, standard FX 5 decimals. BTCUSD and
+    # USDJPY previously fell through to 100000, making prices 10000x/100x
+    # too small.
+    if sym in DIV_10:
+        return 10.0
+    if sym in DIV_1000 or sym.endswith("JPY"):
+        return 1000.0
+    return 100000.0
 
 
 def decompress(content: bytes) -> bytes:
@@ -41,8 +53,8 @@ def decompress(content: bytes) -> bytes:
             return decoder(content)
         except Exception:
             continue
-    if len(content) % RECORD_SIZE == 0:
-        return content
+    # Do NOT fall back to treating the raw body as ticks: an HTML error page
+    # whose length happens to be a multiple of 20 used to become fake data.
     raise ValueError("Unsupported or corrupt Dukascopy compression")
 
 
@@ -53,6 +65,12 @@ def parse_ticks(raw: bytes, hour_start: float, divisor: float) -> list[dict]:
         try:
             ms, ask_i, bid_i, ask_vol, bid_vol = struct.unpack(">IIIff", chunk)
         except struct.error:
+            continue
+        if ms >= 3_600_000:
+            continue  # tick offset must fall inside its hour file
+        if not (ask_vol == ask_vol and bid_vol == bid_vol):  # NaN guard
+            continue
+        if ask_vol in (float("inf"), float("-inf")) or bid_vol in (float("inf"), float("-inf")):
             continue
         ask = ask_i / divisor
         bid = bid_i / divisor
@@ -238,11 +256,13 @@ async def download_day_hours(
         else:
             failed_h += 1
 
-    if success_h > 0:
-        classification = "SUCCESS"
-    elif failed_h > 0:
-        # Any failed hour without successful data → day is incomplete
+    if failed_h > 0:
+        # Any failed hour means the day is incomplete, even if other hours
+        # downloaded. Classifying it SUCCESS marked it verified forever and
+        # the missing hours were never re-downloaded.
         classification = "FAILED"
+    elif success_h > 0:
+        classification = "SUCCESS"
     else:
         classification = "EXPECTED_EMPTY"
 
