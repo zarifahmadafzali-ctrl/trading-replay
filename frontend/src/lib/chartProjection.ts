@@ -104,3 +104,17 @@ export function paneRect(canvasW: number, canvasH: number, info: PaneInfo = {}):
   const h = ok(info.paneH) && info.paneH <= canvasH + 1 ? info.paneH : ok(info.timeScaleH) && info.timeScaleH < canvasH ? canvasH - info.timeScaleH : canvasH;
   return { x, y: 0, w: Math.max(1, Math.min(w, canvasW - x)), h: Math.max(1, Math.min(h, canvasH)) };
 }
+
+/** Index of the bar whose open time is nearest `time` (binary search; bars sorted by time). -1 when empty. */
+export function nearestBarIndex(bars: BarTime[], time: number): number {
+  if (!bars.length || !Number.isFinite(time)) return -1;
+  let lo = 0;
+  let hi = bars.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (bars[mid]!.time < time) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo > 0 && Math.abs(bars[lo - 1]!.time - time) <= Math.abs(bars[lo]!.time - time)) return lo - 1;
+  return lo;
+}

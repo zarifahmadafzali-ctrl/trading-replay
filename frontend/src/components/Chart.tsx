@@ -101,6 +101,7 @@ import {
 import {
   continuousLogicalAt,
   logicalToTime,
+  nearestBarIndex,
   paneRect,
   projectionPeriod,
   timeToLogical,
@@ -716,9 +717,18 @@ export function Chart({
     if (hoverShapeIdRef.current) fp += `|h${hoverShapeIdRef.current}`;
     let range = "";
     try {
-      const r = handlesRef.current?.chart.timeScale().getVisibleLogicalRange();
+      const ts = handlesRef.current?.chart.timeScale();
+      const r = ts?.getVisibleLogicalRange();
       if (r && Number.isFinite(r.from) && Number.isFinite(r.to)) {
-        range = `${r.from.toFixed(3)}:${r.to.toFixed(3)}`;
+        // Exact-ish range plus probe pixels: axis-width / bar-spacing changes can move every
+        // drawing while the logical range stays identical, and a 3-decimal range hid small pans.
+        const px0 = ts?.logicalToCoordinate(r.from as never);
+        const px1 = ts?.logicalToCoordinate((r.from + 1) as never);
+        let axisW = "";
+        try {
+          axisW = String(handlesRef.current?.chart.priceScale("right").width() ?? "");
+        } catch { /* scale not ready */ }
+        range = `${r.from.toFixed(6)}:${r.to.toFixed(6)}:${px0 ?? "n"}:${px1 ?? "n"}:${axisW}`;
       }
     } catch {
       /* chart not ready */
@@ -760,16 +770,9 @@ export function Chart({
     const canvasH = canvas ? canvas.clientHeight : 0;
     const now = performance.now();
 
-    // Phase 1: Return cached pane info if canvas dimensions haven't changed.
-    const cached = paneInfoCacheRef.current;
-    if (
-      cached &&
-      cached.canvasW === canvasW &&
-      cached.canvasH === canvasH &&
-      now - cached.time < 250 // cache valid for 250ms; invalidated on resize below
-    ) {
-      return cached.info;
-    }
+    // No time-based cache: price-axis width changes during pan/zoom, and serving a
+    // 250ms-old plot width made the overlay clip/paint against stale geometry.
+    void canvasW; void canvasH; void now;
 
     const info: PaneInfo = {};
     try {
@@ -792,7 +795,6 @@ export function Chart({
       /* chart not ready */
     }
 
-    paneInfoCacheRef.current = { info, time: now, canvasW, canvasH };
     return info;
   }
 
@@ -828,7 +830,7 @@ export function Chart({
     const w = canvas.clientWidth;
     const h = canvas.clientHeight;
     if (w <= 0 || h <= 0) return;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const needW = Math.max(1, Math.floor(w * dpr));
     const needH = Math.max(1, Math.floor(h * dpr));
     if (canvas.width !== needW || canvas.height !== needH) {
@@ -1636,16 +1638,8 @@ export function Chart({
     if (mode === "off") return point;
     const data = barsRef.current;
     if (!data.length) return point;
-    // Find nearest bar by time
-    let best = data[0];
-    let bestDt = Math.abs(data[0].time - point.time);
-    for (let i = 1; i < data.length; i++) {
-      const dt = Math.abs(data[i].time - point.time);
-      if (dt < bestDt) {
-        bestDt = dt;
-        best = data[i];
-      }
-    }
+    // Nearest bar by time (binary search — this runs on pointermove while placing/dragging).
+    const best = data[Math.max(0, nearestBarIndex(data, point.time))]!;
     const ohlc = [best.open, best.high, best.low, best.close];
     let nearestPrice = ohlc[0];
     let bestDp = Math.abs(ohlc[0] - point.price);
@@ -1700,7 +1694,7 @@ export function Chart({
       !dragRef.current;
     if (idleOverlay) {
       if (overlayPaintKeyRef.current === "__empty__") return;
-      const dpr0 = window.devicePixelRatio || 1;
+      const dpr0 = Math.min(window.devicePixelRatio || 1, 2);
       const needW0 = Math.floor(w * dpr0);
       const needH0 = Math.floor(h * dpr0);
       if (canvas.width !== needW0 || canvas.height !== needH0) {
@@ -1751,7 +1745,7 @@ export function Chart({
     }
     lastProjectionKeyRef.current = projKey;
 
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const needW = Math.floor(w * dpr);
     const needH = Math.floor(h * dpr);
     if (canvas.width !== needW || canvas.height !== needH) {
@@ -2894,6 +2888,10 @@ export function Chart({
     };
 
     const onRange = () => {
+      // Pan/zoom: never serve screen pixels cached under the previous projection.
+      screenCoordCacheRef.current.clear();
+      shapeBoundsCacheRef.current.clear();
+      lastPreviewBoundsRef.current = null;
       redrawSoon();
       // P10: when the user pans/zooms into history outside the resident window, ask parent to load days.
       const fn = onNeedHistoricalBarsRef.current;
@@ -3005,7 +3003,7 @@ export function Chart({
       }
     };
 
-    const onPointerMove = (ev: PointerEvent) => {
+    const processPointerMove = (ev: PointerEvent) => {
       const rect = el.getBoundingClientRect();
       const x = ev.clientX - rect.left;
       const y = ev.clientY - rect.top;
@@ -3056,6 +3054,7 @@ export function Chart({
         // Drawing tool selected: finger move must not scroll the document.
         ev.preventDefault();
       } else if (tool === "crosshair" || tool === "none") {
+        if (ev.buttons !== 0) return; // panning/zooming: no hover hit-test or hover redraw
         // P1: hover hit-test at most once per frame; skip when no editable shapes.
         hoverPtrRef.current = { x, y };
         if (hoverHitRafRef.current == null) {
@@ -3101,6 +3100,38 @@ export function Chart({
       if (placing || stepsRef.current.length >= 1 || dragRef.current) {
         scheduleRedraw();
       }
+    };
+
+    // Fast mice fire pointermove far above frame rate; drag/placement work
+    // (applyDragAt, parent notify + save, magnet, native crosshair) must run
+    // at most once per frame with the latest position, or the app freezes.
+    let pendingMove: PointerEvent | null = null;
+    let moveRaf: number | null = null;
+    const flushPendingMove = () => {
+      if (moveRaf != null) cancelAnimationFrame(moveRaf);
+      moveRaf = null;
+      const ev = pendingMove;
+      pendingMove = null;
+      if (ev) processPointerMove(ev);
+    };
+    const onPointerMove = (ev: PointerEvent) => {
+      const placingNow =
+        stepsRef.current.length === 1 &&
+        ["trendline", "ray", "extended", "rectangle", "measure", "fib", "channel"].includes(drawToolRef.current);
+      if (dragRef.current || placingNow) {
+        if (dragRef.current || ev.pointerType === "touch") ev.preventDefault();
+        pendingMove = ev;
+        if (moveRaf == null) {
+          moveRaf = requestAnimationFrame(() => {
+            moveRaf = null;
+            const e = pendingMove;
+            pendingMove = null;
+            if (e) processPointerMove(e);
+          });
+        }
+        return;
+      }
+      processPointerMove(ev);
     };
 
     const endDrag = () => {
@@ -3151,6 +3182,7 @@ export function Chart({
     };
 
     const onPointerUp = (ev: PointerEvent) => {
+      flushPendingMove(); // apply the final drag/placement position before release logic
       clearNativeCrosshair();
       if (dragRef.current) {
         endDrag();
